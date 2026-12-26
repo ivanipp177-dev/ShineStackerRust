@@ -12,6 +12,31 @@
 
 ## 2026-12-26
 
+### Портирование на Rust (MVP, шаг 1)
+
+- Создан Rust-крейт `shinestacker-rust` (lib `shine_stacker_rust`, edition 2021,
+  без внешних зависимостей, без FFI до выбора интеграции).
+- Портировано ядро Laplacian pyramid fusion из upstream `pyramid.py`
+  (пин `v1.18.2`): генерирующее ядро, `BORDER_REFLECT101`, энергия уровня,
+  слияние базы по entropy+deviation, premultiply альфы, отмена через
+  `AtomicBool`, прогресс по фазам. Явный параметр порядка каналов (BGR/RGB)
+  вместо молчаливой конвенции OpenCV.
+- Добавлен `LICENSE` (LGPL-3.0) и provenance-шапка в `src/pyramid.rs`.
+- Тесты: `cargo test` — 2 unit + 7 интеграционных на синтетике, все зелёные
+  (identity одного кадра на нечётных размерах, выбор резких половин двух
+  кадров, ошибки размерности/пустого входа, отмена, u16-roundtrip, прогресс).
+- Выравнивание (ORB/SIFT, rigid) — следующий шаг: нужен код
+  `ShineStacker.Sharp` и реальные кадры; формат запроса кадров описан
+  в `docs/TEST_FRAMES.md` (3–4 стека + эталонный результат Sharp).
+
+### Инструкции и синхронизация
+
+- Добавлено правило: **при удалении файлов из проекта всегда давать список
+  файлов для удаления** (в `AGENTS.md`, `DECISIONS.md`, `README.md`).
+- Создан `git-push-pull.md` — инструкция по синхронизации рабочей копии
+  `D:\MicroscopeSoft\ShineStackerRust` с репозиторием на GitHub (push/pull,
+  проверка `git status`, процедура удалений по списку).
+
 ### Организация репозитория на ПК владельца
 
 - Если в `D:\MicroscopeSoft\ShineStackerRust` нет `.git`
