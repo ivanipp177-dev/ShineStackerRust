@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use crate::align::AlignParams;
 use crate::depth_map::DepthMapParams;
-use crate::engine::{stack_borrowed, FusionAlgorithm, StackParams};
+use crate::engine::{stack_borrowed, stack_borrowed_tiled, FusionAlgorithm, StackParams, TileRect};
 use crate::error::Error;
 use crate::image::ImageF32;
 use crate::pyramid::{ChannelOrder, Phase, Progress, PyramidParams};
@@ -36,9 +36,13 @@ pub const SSR_FMT_BGR32: u32 = 2;
 pub const SSR_FMT_RGB24: u32 = 3;
 
 /// Params flags: bit0 = align before fusion (otherwise direct fusion);
-/// bit1 = depth-map fusion algorithm instead of the default pyramid halo.
+/// bit1 = depth-map fusion algorithm instead of the default pyramid halo;
+/// bit2 = tiled fusion (production mode for large ~20 MP frames): the
+/// frame is fused tile by tile with overlapping margins and feathered
+/// seams; tile size/margin are automatic. Orthogonal to bit1.
 pub const SSR_FLAG_ALIGN: u32 = 1;
 pub const SSR_FLAG_DEPTH_MAP: u32 = 2;
+pub const SSR_FLAG_TILED: u32 = 4;
 
 /// One input frame descriptor (borrowed buffer).
 #[repr(C)]
@@ -55,6 +59,7 @@ pub struct SsrFrameDesc {
 /// `flags` bit0 (SSR_FLAG_ALIGN) enables alignment; 0 = fuse as-is.
 /// bit1 (SSR_FLAG_DEPTH_MAP) selects the depth-map fusion algorithm
 /// (upstream defaults) instead of the default pyramid halo fusion.
+/// bit2 (SSR_FLAG_TILED) selects tiled fusion for large frames.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct SsrParams {
@@ -147,7 +152,7 @@ fn map_error(e: &Error) -> i32 {
 /// Library version packed as (major << 16) | (minor << 8) | patch.
 #[no_mangle]
 pub extern "C" fn ssr_version() -> u32 {
-    (0u32 << 16) | (3u32 << 8) | 0u32
+    (0u32 << 16) | (4u32 << 8) | 0u32
 }
 
 /// Copy the last error message into `buf` (at most `len` bytes).
@@ -450,23 +455,58 @@ pub extern "C" fn ssr_stack(
             } else {
                 FusionAlgorithm::PyramidHalo
             },
+            tiled: p.flags & SSR_FLAG_TILED != 0,
+            tile_size: 0,
+            tile_margin: 0,
         };
         let get_gray = |i: usize| {
             desc_to_gray(&descs[i]).map_err(|_| Error::InvalidParameter("frame conversion"))
         };
-        let get_image = |i: usize| {
-            frame_to_bgr(&descs[i]).map_err(|_| Error::InvalidParameter("frame conversion"))
-        };
-        let result = stack_borrowed(
-            frame_count as usize,
-            first.width,
-            first.height,
-            get_gray,
-            get_image,
-            &stack_params,
-            cancel_ref,
-            Some(&progress),
-        )
+        let result = if stack_params.tiled {
+            // Sub-rectangle views of the borrowed descriptors: the
+            // tiled engine asks for exactly the source pixels it
+            // needs, so conversion touches only tile-sized parts.
+            let get_image_rect = |i: usize, r: TileRect| {
+                let d = &descs[i];
+                let b = bpp(d.format).ok_or(Error::InvalidParameter("frame conversion"))?;
+                let offset = (r.y as usize)
+                    .checked_mul(d.stride as usize)
+                    .and_then(|v| v.checked_add((r.x as usize) * b))
+                    .ok_or(Error::InvalidParameter("frame conversion"))?;
+                let sub = SsrFrameDesc {
+                    data: unsafe { d.data.add(offset) },
+                    width: r.width,
+                    height: r.height,
+                    stride: d.stride,
+                    format: d.format,
+                };
+                frame_to_bgr(&sub).map_err(|_| Error::InvalidParameter("frame conversion"))
+            };
+            stack_borrowed_tiled(
+                frame_count as usize,
+                first.width,
+                first.height,
+                get_gray,
+                get_image_rect,
+                &stack_params,
+                cancel_ref,
+                Some(&progress),
+            )
+        } else {
+            let get_image = |i: usize| {
+                frame_to_bgr(&descs[i]).map_err(|_| Error::InvalidParameter("frame conversion"))
+            };
+            stack_borrowed(
+                frame_count as usize,
+                first.width,
+                first.height,
+                get_gray,
+                get_image,
+                &stack_params,
+                cancel_ref,
+                Some(&progress),
+            )
+        }
         .map_err(|e| (map_error(&e), e.to_string()))?;
         let image = result.image;
         let stats = SsrStats {
@@ -524,8 +564,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn version_is_030() {
-        assert_eq!(ssr_version(), 0x0003_00);
+    fn version_is_040() {
+        assert_eq!(ssr_version(), 0x0004_00);
     }
 
     #[test]

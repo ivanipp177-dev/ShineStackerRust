@@ -72,6 +72,9 @@
                 <ComboBoxItem Content="Pyramid halo (Sharp)" IsSelected="True" />
                 <ComboBoxItem Content="Depth Map (upstream)" />
             </ComboBox>
+            <CheckBox x:Name="TiledCheckBox" Content="Тайлы (большие кадры)"
+                      VerticalAlignment="Center" Margin="0,0,12,0"
+                      ToolTip="Тайлинговый fusion для больших кадров (DLL 0.4.0+): матрица памяти по тайлам, результат — с фейзерной сшивкой" />
             <TextBlock x:Name="DllVersionText" VerticalAlignment="Center" Margin="0,0,12,0"
                        Text="DLL: …" />
             <TextBlock x:Name="StatusText" VerticalAlignment="Center" TextWrapping="Wrap"

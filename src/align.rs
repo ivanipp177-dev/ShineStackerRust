@@ -872,15 +872,35 @@ pub fn warp_affine_cubic_replicate_blur(
     img: &ImageF32,
     transform: &PartialAffine,
 ) -> Result<ImageF32, Error> {
+    warp_affine_cubic_replicate_blur_to(img, transform, img.width, img.height)
+}
+
+/// Like [`warp_affine_cubic_replicate_blur`], but the output canvas has
+/// the given dimensions (which may differ from the source — used by the
+/// tiled engine path, where a cropped source tile is warped onto a
+/// destination tile rectangle). With `out_width == img.width` and
+/// `out_height == img.height` the result is identical to the plain warp.
+pub fn warp_affine_cubic_replicate_blur_to(
+    img: &ImageF32,
+    transform: &PartialAffine,
+    out_width: u32,
+    out_height: u32,
+) -> Result<ImageF32, Error> {
+    if out_width == 0 || out_height == 0 {
+        return Err(Error::InvalidParameter(
+            "warp output dimensions must be > 0",
+        ));
+    }
     let inv = transform
         .inverse()
         .ok_or(Error::InvalidParameter("singular affine transform"))?;
-    let (w, h, ch) = (
+    let (sw, sh, ch) = (
         img.width_usize(),
         img.height_usize(),
         img.channels as usize,
     );
-    let mut warped = vec![0.0f32; img.data.len()];
+    let (w, h) = (out_width as usize, out_height as usize);
+    let mut warped = vec![0.0f32; w * h * ch];
     let mut coverage = vec![0.0f32; w * h];
     let threads = if h < 128 {
         1
@@ -905,7 +925,7 @@ pub fn warp_affine_cubic_replicate_blur(
                 let y0 = syf.floor() as i64;
                 let (fx, fy) = (sxf - x0 as f32, syf - y0 as f32);
                 let inside = |xx: i64, yy: i64| -> f32 {
-                    if xx >= 0 && yy >= 0 && (xx as usize) < w && (yy as usize) < h {
+                    if xx >= 0 && yy >= 0 && (xx as usize) < sw && (yy as usize) < sh {
                         1.0
                     } else {
                         0.0
@@ -916,18 +936,19 @@ pub fn warp_affine_cubic_replicate_blur(
                     + inside(x0, y0 + 1) * (1.0 - fx) * fy
                     + inside(x0 + 1, y0 + 1) * fx * fy;
                 // Tap coordinates/weights hoisted out of the channel loop
-                // (same products and summation order as before).
+                // (same products and summation order as before). Taps are
+                // taken against the *source* dimensions (sw, sh).
                 let xs = [
-                    reflect101(x0 - 1, w as i64),
-                    reflect101(x0, w as i64),
-                    reflect101(x0 + 1, w as i64),
-                    reflect101(x0 + 2, w as i64),
+                    reflect101(x0 - 1, sw as i64),
+                    reflect101(x0, sw as i64),
+                    reflect101(x0 + 1, sw as i64),
+                    reflect101(x0 + 2, sw as i64),
                 ];
                 let ys = [
-                    reflect101(y0 - 1, h as i64),
-                    reflect101(y0, h as i64),
-                    reflect101(y0 + 1, h as i64),
-                    reflect101(y0 + 2, h as i64),
+                    reflect101(y0 - 1, sh as i64),
+                    reflect101(y0, sh as i64),
+                    reflect101(y0 + 1, sh as i64),
+                    reflect101(y0 + 2, sh as i64),
                 ];
                 let wx = [
                     cubic_kernel(sxf - (x0 - 1) as f32),
@@ -944,7 +965,7 @@ pub fn warp_affine_cubic_replicate_blur(
                 for c in 0..ch {
                     let mut acc = 0.0f32;
                     for dy in 0..4 {
-                        let row_base = ys[dy] * w;
+                        let row_base = ys[dy] * sw;
                         for dx in 0..4 {
                             acc += wx[dx] * wy[dy] * src[(row_base + xs[dx]) * ch + c];
                         }
@@ -995,8 +1016,10 @@ pub fn warp_affine_cubic_replicate_blur(
         }
     }
     Ok(ImageF32 {
+        width: out_width,
+        height: out_height,
+        channels: img.channels,
         data: out,
-        ..img.clone()
     })
 }
 
@@ -1026,7 +1049,7 @@ pub fn align_chain_transforms_gray<F>(
     mut get_gray: F,
     params: &AlignParams,
     cancel: Option<&AtomicBool>,
-    progress: Option<&(dyn Fn(usize, usize))>,
+    progress: Option<&dyn Fn(usize, usize)>,
 ) -> Result<ChainTransforms, Error>
 where
     F: FnMut(usize) -> Result<Vec<f32>, Error>,
@@ -1109,7 +1132,7 @@ pub fn align_chain_transforms(
     frames: &[ImageF32],
     params: &AlignParams,
     cancel: Option<&AtomicBool>,
-    progress: Option<&(dyn Fn(usize, usize))>,
+    progress: Option<&dyn Fn(usize, usize)>,
 ) -> Result<ChainTransforms, Error> {
     if frames.is_empty() {
         return Err(Error::InvalidParameter("align_chain requires frames"));
@@ -1173,7 +1196,7 @@ pub fn align_chain(
     frames: &[ImageF32],
     params: &AlignParams,
     cancel: Option<&AtomicBool>,
-    progress: Option<&(dyn Fn(usize, usize))>,
+    progress: Option<&dyn Fn(usize, usize)>,
 ) -> Result<AlignChainResult, Error> {
     let chain = align_chain_transforms(frames, params, cancel, progress)?;
     let mut aligned: Vec<Option<ImageF32>> = (0..frames.len()).map(|_| None).collect();

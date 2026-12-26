@@ -98,6 +98,36 @@ impl ImageF32 {
             .collect()
     }
 
+    /// Copy the sub-rectangle `(x, y, width, height)` into a new image.
+    pub fn crop(&self, x: u32, y: u32, width: u32, height: u32) -> Result<Self, Error> {
+        if width == 0 || height == 0 {
+            return Err(Error::InvalidParameter("crop rectangle is empty"));
+        }
+        let x1 = x.checked_add(width).ok_or_else(|| {
+            Error::InvalidParameter("crop rectangle outside image")
+        })?;
+        let y1 = y.checked_add(height).ok_or_else(|| {
+            Error::InvalidParameter("crop rectangle outside image")
+        })?;
+        if x1 > self.width || y1 > self.height {
+            return Err(Error::InvalidParameter(
+                "crop rectangle outside image",
+            ));
+        }
+        let ch = self.channels as usize;
+        let mut data = Vec::with_capacity(width as usize * height as usize * ch);
+        for row in y..y1 {
+            let start = ((row as usize) * (self.width as usize) + x as usize) * ch;
+            data.extend_from_slice(&self.data[start..start + width as usize * ch]);
+        }
+        Ok(Self {
+            width,
+            height,
+            channels: self.channels,
+            data,
+        })
+    }
+
     pub fn width_usize(&self) -> usize {
         self.width as usize
     }

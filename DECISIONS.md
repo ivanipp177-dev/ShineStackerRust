@@ -18,6 +18,9 @@
 | 2026-12-26 | Второй алгоритм fusion: Depth Map | ✅ Портирован upstream `depth_map.py` в `src/depth_map.rs` (энергии laplacian/sobel/mod_laplacian/variance/tenengrad, карты average/max, temperature, weight_power); выбор в движке — `FusionAlgorithm`, в DLL — флаг `SSR_FLAG_DEPTH_MAP` (бит1), версия 0.3.0. Сверка с Python/OpenCV-референсом upstream на подмножестве винтового стека: mean abs diff 0.34. Сравнительный замер на том же стеке — в `docs/TEST_FRAMES.md` |
 | 2026-12-26 | Выравнивание (шаг 2) | ✅ Изучен `ShineStacker.Sharp` (`docs/SHARP-MAPPING.md`); реализован MVP в `src/align.rs` + `src/engine.rs`: цепочка от среднего кадра, гейты Sharp, RANSAC similarity, cubic warp replicate-blur. Детектор упрощённый (не бит-в-бит OpenCV ORB), SIFT fallback и streaming halo fusion Sharp — дальше |
 
+| 2026-12-26 | Баланс яркости/цвета upstream (`balance.py`) | ⏳ Не в ядре EDF: позже вынести в отдельную библиотеку (кандидат — панорамная сшивка, компенсация экспозиции на швах). Для одиночного стекинга при стабильной подсветке не требуется; в DLL/FFI ядра не закладывать |
+| 2026-12-26 | Производственные режимы upstream (tiles/bunches/auto) | ✅ Тайлинг+авто реализованы (0.4.0): пространственный тайлинг движка поверх обоих алгоритмов (флаг бит2 в DLL, `auto_tile_size`/`auto_tile_margin`), подпрямоугольники borrowed-дескрипторов, фейзерная сшивка; пачки (bunches) оставлены резервом. База — резерв под камеры ~20 Мп |
+
 ## Правила ведения работ (действующие инструкции, с 2026-12-26)
 
 1. **Всегда передавать zip-файл с изменёнными файлами** — каждая поставка

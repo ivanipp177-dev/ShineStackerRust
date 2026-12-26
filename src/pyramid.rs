@@ -96,7 +96,7 @@ fn check_cancel(cancel: Option<&AtomicBool>) -> Result<(), Error> {
     }
 }
 
-fn report(progress: Option<&(dyn Fn(Progress))>, current: usize, total: usize, phase: Phase) {
+fn report(progress: Option<&dyn Fn(Progress)>, current: usize, total: usize, phase: Phase) {
     if let Some(cb) = progress {
         cb(Progress {
             phase,
@@ -750,7 +750,7 @@ pub fn pyramid_fusion(
     frames: &[ImageF32],
     params: &PyramidParams,
     cancel: Option<&AtomicBool>,
-    progress: Option<&(dyn Fn(Progress))>,
+    progress: Option<&dyn Fn(Progress)>,
 ) -> Result<ImageF32, Error> {
     if frames.is_empty() {
         return Err(Error::EmptyInput);
@@ -1090,7 +1090,7 @@ pub(crate) fn gaussian_blur_uncovered(
         });
     }
     // Vertical pass only at uncovered pixels.
-    let compute_pixel = |tmp: &[f32], px: usize| -> (usize, usize) {
+    let compute_pixel = |_tmp_slice: &[f32], px: usize| -> (usize, usize) {
         ((px % w), (px / w))
     };
     if threads <= 1 {
@@ -1235,7 +1235,7 @@ fn streaming_core<F>(
     expected_count: usize,
     params: &PyramidParams,
     cancel: Option<&AtomicBool>,
-    progress: Option<&(dyn Fn(Progress))>,
+    progress: Option<&dyn Fn(Progress)>,
 ) -> Result<ImageF32, Error>
 where
     F: FnMut() -> Option<Result<ImageF32, Error>>,
@@ -1351,7 +1351,7 @@ pub fn pyramid_fusion_streaming_iter<I>(
     expected_count: usize,
     params: &PyramidParams,
     cancel: Option<&AtomicBool>,
-    progress: Option<&(dyn Fn(Progress))>,
+    progress: Option<&dyn Fn(Progress)>,
 ) -> Result<ImageF32, Error>
 where
     I: Iterator<Item = ImageF32>,
@@ -1375,7 +1375,7 @@ pub fn pyramid_fusion_streaming_factory<F>(
     mut factory: F,
     params: &PyramidParams,
     cancel: Option<&AtomicBool>,
-    progress: Option<&(dyn Fn(Progress))>,
+    progress: Option<&dyn Fn(Progress)>,
 ) -> Result<ImageF32, Error>
 where
     F: FnMut(usize) -> Result<ImageF32, Error>,
@@ -1404,7 +1404,7 @@ pub fn pyramid_fusion_streaming(
     frames: &[ImageF32],
     params: &PyramidParams,
     cancel: Option<&AtomicBool>,
-    progress: Option<&(dyn Fn(Progress))>,
+    progress: Option<&dyn Fn(Progress)>,
 ) -> Result<ImageF32, Error> {
     pyramid_fusion_streaming_iter(
         frames.iter().cloned(),

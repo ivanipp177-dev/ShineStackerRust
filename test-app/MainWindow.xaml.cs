@@ -183,8 +183,12 @@ public partial class MainWindow : Window
             session = new NativeSession(_frameBytes, _width, _height, _bpp, _formatCode);
             _activeSession = session;
 
-            uint flags = Native.FlagAlign | (IsDepthSelected ? Native.FlagDepthMap : 0u);
-            string algoName = IsDepthSelected ? "Depth Map" : "Pyramid halo";
+            bool tiled = TiledCheckBox.IsChecked == true;
+            uint flags = Native.FlagAlign
+                | (IsDepthSelected ? Native.FlagDepthMap : 0u)
+                | (tiled ? Native.FlagTiled : 0u);
+            string algoName = (IsDepthSelected ? "Depth Map" : "Pyramid halo")
+                + (tiled ? " + Тайлы" : "");
             var run = await RunOnceAsync(
                 session, _frameBytes.Count, flags, $"Стекинг ({algoName})", 0, 100);
 
@@ -574,6 +578,7 @@ public partial class MainWindow : Window
         CancelButton.IsEnabled = busy;
         CopyButton.IsEnabled = !busy && !string.IsNullOrWhiteSpace(BenchLogText.Text);
         AlgorithmCombo.IsEnabled = !busy;
+        TiledCheckBox.IsEnabled = !busy;
     }
 
     private void SetStatus(string text, bool error = false)

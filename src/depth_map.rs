@@ -130,7 +130,7 @@ fn check_cancel(cancel: Option<&AtomicBool>) -> Result<(), Error> {
     }
 }
 
-fn report(progress: Option<&(dyn Fn(Progress))>, current: usize, total: usize, phase: Phase) {
+fn report(progress: Option<&dyn Fn(Progress)>, current: usize, total: usize, phase: Phase) {
     if let Some(cb) = progress {
         cb(Progress {
             phase,
@@ -529,7 +529,7 @@ fn depth_map_core<F>(
     count: usize,
     params: &DepthMapParams,
     cancel: Option<&AtomicBool>,
-    progress: Option<&(dyn Fn(Progress))>,
+    progress: Option<&dyn Fn(Progress)>,
 ) -> Result<ImageF32, Error>
 where
     F: FnMut(usize) -> Result<ImageF32, Error>,
@@ -777,7 +777,7 @@ pub fn depth_map_fusion(
     frames: &[ImageF32],
     params: &DepthMapParams,
     cancel: Option<&AtomicBool>,
-    progress: Option<&(dyn Fn(Progress))>,
+    progress: Option<&dyn Fn(Progress)>,
 ) -> Result<ImageF32, Error> {
     if frames.is_empty() {
         return Err(Error::EmptyInput);
@@ -800,7 +800,7 @@ pub fn depth_map_fusion_factory<F>(
     mut factory: F,
     params: &DepthMapParams,
     cancel: Option<&AtomicBool>,
-    progress: Option<&(dyn Fn(Progress))>,
+    progress: Option<&dyn Fn(Progress)>,
 ) -> Result<ImageF32, Error>
 where
     F: FnMut(usize) -> Result<ImageF32, Error>,

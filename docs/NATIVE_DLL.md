@@ -20,7 +20,7 @@ cargo build --release            # target/release/shine_stacker_rust.dll
 
 Экспорты: `ssr_version`, `ssr_stack`, `ssr_last_error_message`, `ssr_clear_last_error`.
 
-- `ssr_version()` → `(major<<16)|(minor<<8)|patch` (сейчас `0x000300` = 0.3.0).
+- `ssr_version()` → `(major<<16)|(minor<<8)|patch` (сейчас `0x000400` = 0.4.0).
 - `ssr_stack(frames, frame_count, params, out_pixels, out_capacity,
   out_stats, progress_cb, progress_user, cancel_flag) -> i32`
 
@@ -36,7 +36,8 @@ cargo build --release            # target/release/shine_stacker_rust.dll
 `min_size=32`, `gen_kernel=0.4`, `max_features=500`, `min_good_matches=20`,
 `ransac_threshold=3.0`, `ransac_seed=12345`, `flags`: бит0 `SSR_FLAG_ALIGN`
 (выравнивание включено; 0 — прямое слияние без выравнивания), бит1
-`SSR_FLAG_DEPTH_MAP` (алгоритм Depth Map вместо pyramid halo).
+`SSR_FLAG_DEPTH_MAP` (алгоритм Depth Map вместо pyramid halo), бит2
+`SSR_FLAG_TILED` (тайлинг для больших кадров, см. ниже).
 
 Алгоритм fusion выбирается флагом `flags` (бит1). Depth Map в DLL
 работает с upstream-дефолтами (`DepthMapParams::default()`): энергия
@@ -49,6 +50,21 @@ Depth Map в DLL-пути делает два прохода по кадрам (
 и бленд) — кадры перечитываются из pinned-буферов (копий по-прежнему
 нет, но warp/конверсия считаются дважды) в обмен на O(несколько
 плоскостей) рабочей памяти при любом числе кадров.
+
+Тайлинг (production-режим для больших кадров, ~20 Мп): бит2 включает
+потайловый fusion поверх любого алгоритма (Pyramid halo и Depth Map).
+Кадр режется на core-тайлы с перекрытием; каждый расширенный тайл
+проходит полный fusion по подпрямоугольникам borrowed-дескрипторов
+(конвертируется только нужная часть кадра, warp считается по
+скорректированным трансформов), результаты сшиваются с фейзерными
+весами в зонах перекрытия. Размер core-тайла автоматический
+(`auto_tile_size`: одна плитка до 2048 px по длинной стороне, 1024 px
+до 4096 px, далее 2048 px), перекрытие — `auto_tile_margin`
+(1/8 core, 8..256 px); в Rust API размер/перекрытие задаются полями
+`StackParams::tile_size/tile_margin` (0 = авто). Прогресс в тайлинговом
+режиме идёт по тайлам (`FusingLevels`, current = готово тайлов).
+Раскладка `SsrParams` не изменилась. На синтетике тайлинг совпадает с
+нетайловым путём в пределах mean abs diff ~0.3 (см. CHANGELOG 0.4.0).
 
 Коды возврата: `0 OK`, `1 INVALID_ARG`, `2 DIMENSION_MISMATCH`,
 `3 TOO_FEW_FRAMES` (<2), `4 NO_FRAME_ALIGNED`, `5 CANCELLED`,

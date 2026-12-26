@@ -22,15 +22,16 @@ pub use align::{
     align_chain, align_chain_transforms, align_chain_transforms_gray, detect_features,
     detect_features_multiscale, estimate_rigid, estimate_rigid_detailed,
     estimate_rigid_gray_detailed, estimate_similarity_ransac, match_cross_check,
-    warp_affine_cubic_replicate_blur, AlignChainResult, AlignParams, ChainTransforms,
+    warp_affine_cubic_replicate_blur, warp_affine_cubic_replicate_blur_to, AlignChainResult,
+    AlignParams, ChainTransforms,
     Feature, PartialAffine, RigidEstimateInfo,
 };
 pub use depth_map::{
     depth_map_fusion, depth_map_fusion_factory, DepthEnergy, DepthMapKind, DepthMapParams,
 };
 pub use engine::{
-    stack_borrowed, stack_frames, FrameReport, FrameStatus, FusionAlgorithm, StackParams,
-    StackResult,
+    auto_tile_margin, auto_tile_size, stack_borrowed, stack_borrowed_tiled, stack_frames,
+    FrameReport, FrameStatus, FusionAlgorithm, StackParams, StackResult, TileRect,
 };
 pub use error::Error;
 pub use image::ImageF32;

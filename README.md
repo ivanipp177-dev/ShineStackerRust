@@ -8,11 +8,12 @@ Python между .NET-приложением и обработкой типа S
 
 ## Статус
 
-**Версия 0.3.0 — своя Rust-библиотека EDF с нативной DLL-интеграцией
+**Версия 0.4.0 — своя Rust-библиотека EDF с нативной DLL-интеграцией
 в .NET (cdylib + C ABI, см. [docs/NATIVE_DLL.md](docs/NATIVE_DLL.md)).
 Ядро: rigid-выравнивание (цепочка от среднего кадра) + два fusion-
 алгоритма на выбор: streaming Laplacian pyramid fusion с halo-support
-(Sharp) и Depth Map (upstream, веса по энергиям фокуса). Не копия
+(Sharp) и Depth Map (upstream, веса по энергиям фокуса), плюс
+тайлинговый production-режим для больших (~20 Мп) кадров. Не копия
 Sharp/upstream, а
 развитие: отчёты по кадрам (матрицы/inliers/RMS), тайминги фаз,
 детерминированный seed, stride-aware потоковая конверсия из borrowed-

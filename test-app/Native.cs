@@ -13,6 +13,8 @@ internal static class Native
     public const uint FlagAlign = 1;
     /// SsrParams.Flags: bit1 = depth-map fusion instead of pyramid halo.
     public const uint FlagDepthMap = 2;
+    /// SsrParams.Flags: bit2 = tiled fusion for large (~20 MP) frames.
+    public const uint FlagTiled = 4;
 
     static Native()
     {
