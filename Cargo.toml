@@ -1,6 +1,6 @@
 [package]
 name = "shinestacker-rust"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "LGPL-3.0-only"
 description = "Rust EDF/focus-stacking core for nView-macro (Laplacian pyramid fusion port)"
@@ -14,3 +14,13 @@ crate-type = ["rlib", "cdylib"]  # cdylib = native DLL for .NET P/Invoke (see do
 
 [dependencies]
 # No external crates in the MVP core on purpose: std only.
+
+# Release profile for the shipped DLL / rlib. Thin LTO gives most of
+# the fat-LTO gain at a fraction of link time/memory (fat LTO with a
+# single codegen unit was tried first: parallel test links got
+# OOM-killed in the sandbox and took ~13 min wall). `panic`
+# intentionally stays `unwind`: the FFI boundary (src/ffi.rs) relies
+# on catch_unwind, so panic=abort must NOT be enabled here.
+[profile.release]
+opt-level = 3
+lto = "thin"

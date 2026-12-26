@@ -107,6 +107,7 @@ fn main() -> ExitCode {
                 channel_order: order,
                 ..Default::default()
             },
+            ..Default::default()
         };
         stack_frames(&frames, &params, None, Some(&progress)).map(|r| {
             eprintln!(

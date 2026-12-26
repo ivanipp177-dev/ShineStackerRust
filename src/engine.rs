@@ -12,17 +12,41 @@ use crate::align::{
     align_chain_transforms_gray, to_gray, warp_affine_cubic_replicate_blur, AlignParams,
     PartialAffine, RigidEstimateInfo,
 };
+use crate::depth_map::{depth_map_fusion_factory, DepthMapParams};
 use crate::error::Error;
 use crate::image::ImageF32;
 use crate::pyramid::{
     pyramid_fusion_streaming_factory, Phase, Progress, PyramidParams,
 };
 
+/// Which fusion algorithm the engine runs after alignment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FusionAlgorithm {
+    /// Sharp-style streaming Laplacian pyramid with halo support
+    /// (the original engine behaviour; default).
+    PyramidHalo,
+    /// Upstream depth-map stacking: per-frame focus energies become
+    /// per-pixel weights for a weighted pyramid blend.
+    DepthMap,
+}
+
+impl Default for FusionAlgorithm {
+    fn default() -> Self {
+        FusionAlgorithm::PyramidHalo
+    }
+}
+
 /// Combined parameters for alignment + fusion.
 #[derive(Debug, Clone)]
 pub struct StackParams {
     pub align: AlignParams,
     pub pyramid: PyramidParams,
+    /// Depth-map parameters; used only when `algorithm` is
+    /// `FusionAlgorithm::DepthMap`. The engine overrides
+    /// `channel_order` (from `align`) and `max_pixel_value` (from
+    /// `pyramid`) so a run has a single source of truth for both.
+    pub depth_map: DepthMapParams,
+    pub algorithm: FusionAlgorithm,
     /// Run the alignment stage; when false every frame is fused as-is.
     pub align_enabled: bool,
 }
@@ -32,6 +56,8 @@ impl Default for StackParams {
         Self {
             align: AlignParams::default(),
             pyramid: PyramidParams::default(),
+            depth_map: DepthMapParams::default(),
+            algorithm: FusionAlgorithm::PyramidHalo,
             align_enabled: true,
         }
     }
@@ -191,25 +217,39 @@ where
     // Pyramid params follow the align channel order (single source of truth).
     let mut pyramid_params = params.pyramid.clone();
     pyramid_params.channel_order = params.align.channel_order;
+    let mut depth_map_params = params.depth_map.clone();
+    depth_map_params.channel_order = params.align.channel_order;
+    depth_map_params.max_pixel_value = pyramid_params.max_pixel_value;
+
+    let mut make_frame = |i: usize| {
+        let frame = get_image(i)?;
+        if !params.align_enabled || i == reference_index {
+            Ok(frame)
+        } else {
+            match transforms[i] {
+                Some(m) => warp_affine_cubic_replicate_blur(&frame, &m),
+                None => Ok(frame),
+            }
+        }
+    };
 
     let started = Instant::now();
-    let image = pyramid_fusion_streaming_factory(
-        &used_indices,
-        |i| {
-            let frame = get_image(i)?;
-            if !params.align_enabled || i == reference_index {
-                Ok(frame)
-            } else {
-                match transforms[i] {
-                    Some(m) => warp_affine_cubic_replicate_blur(&frame, &m),
-                    None => Ok(frame),
-                }
-            }
-        },
-        &pyramid_params,
-        cancel,
-        progress,
-    )?;
+    let image = match params.algorithm {
+        FusionAlgorithm::PyramidHalo => pyramid_fusion_streaming_factory(
+            &used_indices,
+            &mut make_frame,
+            &pyramid_params,
+            cancel,
+            progress,
+        )?,
+        FusionAlgorithm::DepthMap => depth_map_fusion_factory(
+            &used_indices,
+            &mut make_frame,
+            &depth_map_params,
+            cancel,
+            progress,
+        )?,
+    };
     let fusion_ms = started.elapsed().as_millis() as u64;
 
     Ok(StackResult {

@@ -20,7 +20,7 @@ cargo build --release            # target/release/shine_stacker_rust.dll
 
 Экспорты: `ssr_version`, `ssr_stack`, `ssr_last_error_message`, `ssr_clear_last_error`.
 
-- `ssr_version()` → `(major<<16)|(minor<<8)|patch` (сейчас `0x000200` = 0.2.0).
+- `ssr_version()` → `(major<<16)|(minor<<8)|patch` (сейчас `0x000300` = 0.3.0).
 - `ssr_stack(frames, frame_count, params, out_pixels, out_capacity,
   out_stats, progress_cb, progress_user, cancel_flag) -> i32`
 
@@ -35,11 +35,28 @@ cargo build --release            # target/release/shine_stacker_rust.dll
 `SsrParams` (нулевой указатель или нулевые поля = дефолты):
 `min_size=32`, `gen_kernel=0.4`, `max_features=500`, `min_good_matches=20`,
 `ransac_threshold=3.0`, `ransac_seed=12345`, `flags`: бит0 `SSR_FLAG_ALIGN`
-(выравнивание включено; 0 — прямое слияние без выравнивания).
+(выравнивание включено; 0 — прямое слияние без выравнивания), бит1
+`SSR_FLAG_DEPTH_MAP` (алгоритм Depth Map вместо pyramid halo).
+
+Алгоритм fusion выбирается флагом `flags` (бит1). Depth Map в DLL
+работает с upstream-дефолтами (`DepthMapParams::default()`): энергия
+laplacian (blur 5, ksize 5), карта max без температуры, одна
+bilateral d=1 (σcolor 0.8, σspace 2), 5 уровней пирамиды, сглаживание
+весов ksize 1, `weight_power=1`. Тонкая настройка параметров Depth Map
+доступна только в Rust API (`src/depth_map.rs`), в ABI не вынесена —
+раскладка `SsrParams` ради этого не расширяется. Учтите по памяти:
+Depth Map в DLL-пути делает два прохода по кадрам (статистика энергий
+и бленд) — кадры перечитываются из pinned-буферов (копий по-прежнему
+нет, но warp/конверсия считаются дважды) в обмен на O(несколько
+плоскостей) рабочей памяти при любом числе кадров.
 
 Коды возврата: `0 OK`, `1 INVALID_ARG`, `2 DIMENSION_MISMATCH`,
 `3 TOO_FEW_FRAMES` (<2), `4 NO_FRAME_ALIGNED`, `5 CANCELLED`,
-`6 OUTPUT_TOO_SMALL`, `7 INTERNAL` (паника перехвачена на границе).
+`6 OUTPUT_TOO_SMALL`, `7 INTERNAL` — паника внутри Rust перехвачена
+`catch_unwind` на границе и превращена в код 7, текст паники лежит в
+last_error. Не перехватываются перехватом такого рода: OOM-убийство,
+stack overflow и SIGILL на CPU ниже x86-64-v3 — это abort, а не panic;
+битый указатель вызывающего — нарушение контракта, а не паника.
 Текст ошибки — `ssr_last_error_message(buf, len)` (потоковая, буфер вызывающего).
 
 ### Владение и потоки
@@ -54,6 +71,30 @@ cargo build --release            # target/release/shine_stacker_rust.dll
 - Отмена: `cancel_flag` — указатель на байт вызывающего; Rust поллит его
   watcher-потоком (5 мс) во внутренний атомик и возвращает `SSR_CANCELLED`.
   Указатель должен оставаться валиден до возврата из `ssr_stack`.
+
+### Кадры: ноль копий (указатели + stride)
+
+- Байты кадров маршалингом .NET **не копируются**: в дескрипторах
+  (`SsrFrameDesc[]`, ~24 байта на кадр) лежат только указатели на память
+  хоста плюс ширина/высота/stride/формат. Rust читает кадры напрямую из
+  этой памяти (тот же процесс, DLL in-process) и конвертирует потоково
+  по одному кадру на этапах; весь стек во внутренние буферы не
+  материализуется (рабочий набор библиотеки ~200 МБ на 4K независимо
+  от объёма стека хоста, хоть 1–1.5 ГБ).
+- Managed-кадры (`byte[]`): на время вызова закрепить
+  `GCHandleType.Pinned` и передать `AddrOfPinnedObject()` (так делает
+  WPF-стенд `test-app/`). Хэндлы держать живыми до возврата из
+  `ssr_stack`, кадры параллельно не мутировать. Для асинхронного
+  запуска нужен именно `GCHandle`: `fixed` через `await` не переживает
+  (для чисто синхронного участка `fixed` эквивалентен).
+- Unmanaged-кадры (например, данные OpenCV `Mat`): pinning не нужен
+  вообще — передать указатель данных и `step` в качестве stride;
+  `Mat` держать живыми (не `Dispose`) до возврата вызова.
+- `byte** frames` (массив одних указателей) преимуществ не даёт:
+  пининг тех же массивов всё равно нужен, а per-frame stride/формат
+  пришлось бы выносить в отдельные параметры; экономия — сотни байт
+  на маршалинге дескрипторов. Один общий буфер на все кадры тем более
+  не нужен: конкатенация копированием впустую двигала бы 1–1.5 ГБ.
 
 ## Пример вызова из C# (каркас)
 
@@ -73,7 +114,7 @@ struct SsrParams
     public uint MinSize; public float GenKernel;
     public uint MaxFeatures; public uint MinGoodMatches;
     public double RansacThreshold; public ulong RansacSeed;
-    public uint Flags; // 1 = align
+    public uint Flags; // 1 = align, 2 = depth-map fusion
 }
 
 [StructLayout(LayoutKind.Sequential, Pack = 8)]
@@ -114,6 +155,7 @@ static class Native
   (до 8 потоков); детектор фич однопоточный, но оптимизирован
   (предрасчёт градиентов + separable box-sum). Точного OpenCV ORB
   и SIFT fallback пока нет.
-- Производительность (sample-стек 20×1920×1080 через `ssr_stack`,
-  песочница, 2 ядра): ~48 с (align ~19 с + fusion ~29 с), прирост
-  пиковой памяти библиотеки ~200 МиБ сверх буферов вызывающего.
+- Производительность (sample-стек 20×1920×1080, песочница, 2 ядра,
+  после оптимизаций): полный стек ~14 с; прирост пиковой памяти
+  библиотеки ~200 МиБ сверх буферов вызывающего. На Windows стек
+  «камень» 3840×2160×24 через DLL: 15.1 с (см. TEST_FRAMES.md).

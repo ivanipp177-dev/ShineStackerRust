@@ -11,10 +11,10 @@ use std::cell::RefCell;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
 
 use crate::align::AlignParams;
-use crate::engine::{stack_borrowed, StackParams};
+use crate::depth_map::DepthMapParams;
+use crate::engine::{stack_borrowed, FusionAlgorithm, StackParams};
 use crate::error::Error;
 use crate::image::ImageF32;
 use crate::pyramid::{ChannelOrder, Phase, Progress, PyramidParams};
@@ -35,8 +35,10 @@ pub const SSR_FMT_BGR24: u32 = 1;
 pub const SSR_FMT_BGR32: u32 = 2;
 pub const SSR_FMT_RGB24: u32 = 3;
 
-/// Params flags: bit0 = align before fusion (otherwise direct fusion).
+/// Params flags: bit0 = align before fusion (otherwise direct fusion);
+/// bit1 = depth-map fusion algorithm instead of the default pyramid halo.
 pub const SSR_FLAG_ALIGN: u32 = 1;
+pub const SSR_FLAG_DEPTH_MAP: u32 = 2;
 
 /// One input frame descriptor (borrowed buffer).
 #[repr(C)]
@@ -51,6 +53,8 @@ pub struct SsrFrameDesc {
 /// Stack parameters. Zero fields take defaults (min_size 32, gen_kernel 0.4,
 /// max_features 500, min_good_matches 20, ransac_threshold 3.0, seed 12345).
 /// `flags` bit0 (SSR_FLAG_ALIGN) enables alignment; 0 = fuse as-is.
+/// bit1 (SSR_FLAG_DEPTH_MAP) selects the depth-map fusion algorithm
+/// (upstream defaults) instead of the default pyramid halo fusion.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct SsrParams {
@@ -109,6 +113,19 @@ fn set_error(msg: impl Into<String>) {
     LAST_ERROR.with(|cell| *cell.borrow_mut() = msg.into());
 }
 
+/// Extract a human-readable message from a `catch_unwind` panic payload
+/// so the host sees the actual cause (e.g. an index-out-of-bounds at an
+/// unusual resolution) instead of a generic internal-error text.
+fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic payload".to_string()
+    }
+}
+
 fn map_error(e: &Error) -> i32 {
     match e {
         Error::Cancelled => SSR_CANCELLED,
@@ -130,27 +147,32 @@ fn map_error(e: &Error) -> i32 {
 /// Library version packed as (major << 16) | (minor << 8) | patch.
 #[no_mangle]
 pub extern "C" fn ssr_version() -> u32 {
-    (0u32 << 16) | (2u32 << 8) | 0u32
+    (0u32 << 16) | (3u32 << 8) | 0u32
 }
 
 /// Copy the last error message into `buf` (at most `len` bytes).
 /// Returns the full message length in bytes (excluding any NUL).
 #[no_mangle]
 pub extern "C" fn ssr_last_error_message(buf: *mut u8, len: u32) -> u32 {
-    LAST_ERROR.with(|cell| {
-        let msg = cell.borrow();
-        if !buf.is_null() && len > 0 {
-            let n = (msg.len() as u32).min(len) as usize;
-            let out = unsafe { std::slice::from_raw_parts_mut(buf, n) };
-            out.copy_from_slice(&msg.as_bytes()[..n]);
-        }
-        msg.len() as u32
+    // Guarded like ssr_stack: a panic here (e.g. TLS access during host
+    // teardown) must not unwind into the host; report 0 instead.
+    std::panic::catch_unwind(|| {
+        LAST_ERROR.with(|cell| {
+            let msg = cell.borrow();
+            if !buf.is_null() && len > 0 {
+                let n = (msg.len() as u32).min(len) as usize;
+                let out = unsafe { std::slice::from_raw_parts_mut(buf, n) };
+                out.copy_from_slice(&msg.as_bytes()[..n]);
+            }
+            msg.len() as u32
+        })
     })
+    .unwrap_or(0)
 }
 
 #[no_mangle]
 pub extern "C" fn ssr_clear_last_error() {
-    set_error(String::new());
+    let _ = std::panic::catch_unwind(|| set_error(String::new()));
 }
 
 fn bpp(format: u32) -> Option<usize> {
@@ -419,6 +441,15 @@ pub extern "C" fn ssr_stack(
                 ..Default::default()
             },
             pyramid,
+            depth_map: DepthMapParams {
+                max_pixel_value: 255.0,
+                ..Default::default()
+            },
+            algorithm: if p.flags & SSR_FLAG_DEPTH_MAP != 0 {
+                FusionAlgorithm::DepthMap
+            } else {
+                FusionAlgorithm::PyramidHalo
+            },
         };
         let get_gray = |i: usize| {
             desc_to_gray(&descs[i]).map_err(|_| Error::InvalidParameter("frame conversion"))
@@ -474,8 +505,11 @@ pub extern "C" fn ssr_stack(
             set_error(msg);
             code
         }
-        Err(_) => {
-            set_error("internal panic caught at the FFI boundary");
+        Err(payload) => {
+            set_error(format!(
+                "internal panic caught at the FFI boundary: {}",
+                panic_message(payload)
+            ));
             SSR_INTERNAL
         }
     }
@@ -490,8 +524,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn version_is_020() {
-        assert_eq!(ssr_version(), 0x0002_00);
+    fn version_is_030() {
+        assert_eq!(ssr_version(), 0x0003_00);
+    }
+
+    #[test]
+    fn panic_message_extracts_payload() {
+        let r = std::panic::catch_unwind(|| panic!("boom-xyz"));
+        assert!(panic_message(r.expect_err("must panic")).contains("boom-xyz"));
+        let r2 = std::panic::catch_unwind(|| panic!("owned-{}", 42));
+        assert!(panic_message(r2.expect_err("must panic")).contains("owned-42"));
     }
 
     #[test]

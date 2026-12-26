@@ -1,13 +1,14 @@
 <Window x:Class="ShineStackerRust.TestApp.MainWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="ShineStackerRust — тестовая DLL"
-        Width="1150" Height="780" MinWidth="800" MinHeight="560">
+        Title="ShineStackerRust — тестовая DLL (.NET)"
+        Width="1250" Height="860" MinWidth="900" MinHeight="620">
     <Grid Margin="12">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
         </Grid.RowDefinitions>
@@ -23,21 +24,54 @@
         <TextBlock x:Name="InfoText" Grid.Row="1" Margin="0,6,0,8" TextWrapping="Wrap"
                    Text="Выберите папку со стеком: stack.json и raw-кадры (samples\\EDF_…). Стек: —" />
 
-        <!-- Результат -->
-        <Border Grid.Row="2" BorderBrush="Gray" BorderThickness="1" Background="#111111">
-            <Image x:Name="ResultImage" Stretch="Uniform" />
-        </Border>
+        <!-- Результаты: слева pyramid halo, справа depth map -->
+        <Grid Grid.Row="2">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
+            <Border Grid.Column="0" BorderBrush="Gray" BorderThickness="1" Background="#111111" Margin="0,0,4,0">
+                <DockPanel LastChildFill="True">
+                    <TextBlock DockPanel.Dock="Top" Text="Pyramid halo"
+                               Foreground="White" Background="#333333" Padding="6,2" />
+                    <Image x:Name="PyramidImage" Stretch="Uniform" />
+                </DockPanel>
+            </Border>
+            <Border Grid.Column="1" BorderBrush="Gray" BorderThickness="1" Background="#111111" Margin="4,0,0,0">
+                <DockPanel LastChildFill="True">
+                    <TextBlock DockPanel.Dock="Top" Text="Depth Map"
+                               Foreground="White" Background="#333333" Padding="6,2" />
+                    <Image x:Name="DepthImage" Stretch="Uniform" />
+                </DockPanel>
+            </Border>
+        </Grid>
+
+        <!-- Лог теста / метрики -->
+        <TextBox x:Name="BenchLogText" Grid.Row="3" Height="118" Margin="0,8,0,0"
+                 IsReadOnly="True" TextWrapping="NoWrap"
+                 FontFamily="Consolas" FontSize="12"
+                 VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"
+                 Text="Вывод теста (бенчмарка и сравнения алгоритмов) появится здесь." />
 
         <!-- Прогресс -->
-        <ProgressBar x:Name="StackProgress" Grid.Row="3" Height="20" Margin="0,10,0,0"
+        <ProgressBar x:Name="StackProgress" Grid.Row="4" Height="20" Margin="0,10,0,0"
                      Minimum="0" Maximum="100" Value="0" />
 
         <!-- Управление и статус -->
-        <DockPanel Grid.Row="4" Margin="0,8,0,0" LastChildFill="True">
+        <DockPanel Grid.Row="5" Margin="0,8,0,0" LastChildFill="True">
             <Button x:Name="StackButton" Content="Запустить стекинг" Padding="14,5"
                     Margin="0,0,8,0" IsEnabled="False" Click="Stack_Click" />
+            <Button x:Name="BenchButton" Content="Тест: сравнение алгоритмов" Padding="14,5"
+                    Margin="0,0,8,0" IsEnabled="False" Click="Bench_Click" />
             <Button x:Name="CancelButton" Content="Отмена" Padding="14,5"
-                    Margin="0,0,12,0" IsEnabled="False" Click="Cancel_Click" />
+                    Margin="0,0,8,0" IsEnabled="False" Click="Cancel_Click" />
+            <Button x:Name="CopyButton" Content="Копировать результаты" Padding="14,5"
+                    Margin="0,0,12,0" IsEnabled="False" Click="Copy_Click" />
+            <ComboBox x:Name="AlgorithmCombo" Width="190" Margin="0,0,12,0"
+                      IsEnabled="True" SelectedIndex="0" VerticalAlignment="Center">
+                <ComboBoxItem Content="Pyramid halo (Sharp)" IsSelected="True" />
+                <ComboBoxItem Content="Depth Map (upstream)" />
+            </ComboBox>
             <TextBlock x:Name="DllVersionText" VerticalAlignment="Center" Margin="0,0,12,0"
                        Text="DLL: …" />
             <TextBlock x:Name="StatusText" VerticalAlignment="Center" TextWrapping="Wrap"

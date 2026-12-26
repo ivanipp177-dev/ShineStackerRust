@@ -8,10 +8,12 @@ Python между .NET-приложением и обработкой типа S
 
 ## Статус
 
-**Версия 0.2.0 — своя Rust-библиотека EDF с нативной DLL-интеграцией
+**Версия 0.3.0 — своя Rust-библиотека EDF с нативной DLL-интеграцией
 в .NET (cdylib + C ABI, см. [docs/NATIVE_DLL.md](docs/NATIVE_DLL.md)).
-Ядро: rigid-выравнивание (цепочка от среднего кадра) + streaming
-Laplacian pyramid fusion с halo-support. Не копия Sharp/upstream, а
+Ядро: rigid-выравнивание (цепочка от среднего кадра) + два fusion-
+алгоритма на выбор: streaming Laplacian pyramid fusion с halo-support
+(Sharp) и Depth Map (upstream, веса по энергиям фокуса). Не копия
+Sharp/upstream, а
 развитие: отчёты по кадрам (матрицы/inliers/RMS), тайминги фаз,
 детерминированный seed, stride-aware потоковая конверсия из borrowed-
 буферов без материализации кадров и параллельный blur/warp.
@@ -27,7 +29,10 @@ Laplacian pyramid fusion с halo-support. Не копия Sharp/upstream, а
 
 - Минимальный Windows-стенд для проверки DLL из .NET — [`test-app/`](test-app/README.md)
   (WPF: выбор папки стека, прогресс, результат в окне).
-- Тот же стенд целиком на Rust (egui, без .NET) — [`test-app-rust/`](test-app-rust/README.md).
+- Тестирование целиком в .NET-стенде (максимально близко к рабочей
+  программе: pinned-кадры → `ssr_stack` через P/Invoke, выбор алгоритма,
+  бенчмарк-сравнение и метрики качества). Rust-вариант стенда удалён
+  при переносе тестирования в .NET (2026-12-26, см. DECISIONS.md).
 
 ## Зафиксированный upstream (для аудита)
 

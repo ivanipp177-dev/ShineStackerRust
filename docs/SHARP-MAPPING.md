@@ -93,3 +93,30 @@ SIFT fallback, tiles. FFI-конверсия потоковая: borrowed-буф
 конверсия по кадрам на этапах (см. `NATIVE_DLL.md`).
 Лицензионная деталь: Sharp — LGPL-3.0-or-later, upstream-код — LGPL-3.0;
 консервативно держим Rust-крейт под LGPL-3.0-only до отдельной юр. проверки.
+
+## Второй алгоритм: Depth Map (upstream)
+
+В `src/depth_map.rs` портирован алгоритм upstream `depth_map.py`
+(v1.18.2) — второй по плану после pyramid fusion:
+
+- Энергия кадра по серой плоскости: `laplacian` (по умолчанию) —
+  `|Laplacian(GaussianBlur(gray, blur_size), kernel_size)|`, blur 5,
+  ksize 5; также sobel, mod_laplacian (Nayar), variance 5×5, tenengrad.
+- Опции: Gaussian-сглаживание энергии (`energy_gauss_sigma`, по
+  умолчанию выкл.), bilateral-сглаживание (d=1, σcolor 0.8, σspace 2 —
+  на масштабе энергий почти тождественно), карта весов `max` (хард-аргмакс
+  с делением при ничьих; temperature≥1e-4 — softmax) или `average`
+  (доля энергии; ноль энергии — равные веса), `weight_power` с
+  перенормировкой (по умолчанию 1 — шаги пропускаются).
+- Бленд: покадровые Laplacian-пирамиды на ядре OpenCV pyrDown/pyrUp
+  (`[1,4,6,4,1]/16`, 5 уровней), веса — Gaussian-пирамидами тех же
+  уровней (сглаживание весов ksize 1 = тождество), нормализация
+  накопленными весами (`>1e-8`), сборка coarse→fine без abs/clip-|x|
+  (в отличие от pyramid collapse upstream просто клиппит в диапазон).
+- Ядра OpenCV (Gaussian ksize 3/5/7, Laplacian 1/3/5, Sobel, pyrDown/
+  pyrUp, reflect101) сверены импульсными тестами с OpenCV 4.11;
+  bilateral — по модели OpenCV, не бит-в-бит. Отличие от upstream по
+  памяти: энергии не хранятся (при необходимости — временные файлы);
+  статистики и веса пересчитываются проходами по кадрам.
+- В движке выбирается `FusionAlgorithm::DepthMap`, в DLL —
+  `SSR_FLAG_DEPTH_MAP`; в DLL параметры Depth Map — upstream-дефолты.

@@ -1,13 +1,17 @@
 //! Pure-Rust EDF (focus stacking) core for nView-macro.
 //!
-//! Current scope: Laplacian pyramid fusion (upstream Shine Stacker,
-//! LGPL-3.0) and rigid alignment (mirroring ShineStacker.Sharp's
-//! RigidAligner gates/chain; simplified single-scale detector, SIFT
-//! fallback not yet ported). See `docs/SHARP-MAPPING.md`.
+//! Scope: two fusion algorithms over chained rigid alignment —
+//! Sharp-style streaming Laplacian pyramid fusion with halo support
+//! ([`pyramid`]) and upstream depth-map stacking ([`depth_map`]) —
+//! plus the native-DLL C ABI in [`ffi`] (see `docs/NATIVE_DLL.md`).
+//! Alignment mirrors ShineStacker.Sharp's RigidAligner gates/chain
+//! with a simplified detector (SIFT fallback not yet ported).
+//! See `docs/SHARP-MAPPING.md`.
 //!
-//! This crate has no external dependencies and no FFI exports yet.
+//! This crate has no external dependencies.
 
 pub mod align;
+pub mod depth_map;
 pub mod engine;
 pub mod error;
 pub mod ffi;
@@ -21,7 +25,13 @@ pub use align::{
     warp_affine_cubic_replicate_blur, AlignChainResult, AlignParams, ChainTransforms,
     Feature, PartialAffine, RigidEstimateInfo,
 };
-pub use engine::{stack_borrowed, stack_frames, FrameReport, FrameStatus, StackParams, StackResult};
+pub use depth_map::{
+    depth_map_fusion, depth_map_fusion_factory, DepthEnergy, DepthMapKind, DepthMapParams,
+};
+pub use engine::{
+    stack_borrowed, stack_frames, FrameReport, FrameStatus, FusionAlgorithm, StackParams,
+    StackResult,
+};
 pub use error::Error;
 pub use image::ImageF32;
 pub use pyramid::{

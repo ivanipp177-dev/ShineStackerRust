@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::error::Error;
 use crate::image::ImageF32;
-use crate::pyramid::{gaussian_blur_generic, reflect101, ChannelOrder};
+use crate::pyramid::{gaussian_blur_uncovered, reflect101, ChannelOrder};
 
 /// Similarity transform [[a, b, tx], [c, d, ty]] mapping source -> destination.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -286,30 +286,87 @@ fn downsample_area(gray: &[f32], w: usize, h: usize, factor: usize) -> (Vec<f32>
     (out, ow, oh)
 }
 
+fn row_threads(h: usize) -> usize {
+    if h < 128 {
+        1
+    } else {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(8)
+            .min(h)
+    }
+}
+
 /// Separable convolution of a 1-channel buffer, REFLECT101 boundaries.
+/// Row-parallel with scoped threads (same accumulation order per value
+/// as the serial version, so results are bit-identical).
 fn blur_separable(gray: &[f32], w: usize, h: usize, kernel: &[f32]) -> Vec<f32> {
     let r = (kernel.len() / 2) as i64;
+    let threads = row_threads(h);
     let mut tmp = vec![0.0f32; gray.len()];
-    for y in 0..h {
+    let h_pass = |src: &[f32], dst_row: &mut [f32], y: usize| {
         for x in 0..w {
             let mut acc = 0.0f32;
             for (k, &kv) in kernel.iter().enumerate() {
                 let sx = reflect101(x as i64 + k as i64 - r, w as i64);
-                acc += kv * gray[y * w + sx];
+                acc += kv * src[y * w + sx];
             }
-            tmp[y * w + x] = acc;
+            dst_row[x] = acc;
         }
+    };
+    if threads <= 1 {
+        for y in 0..h {
+            let (head, _) = tmp.split_at_mut((y + 1) * w);
+            h_pass(gray, &mut head[y * w..], y);
+        }
+    } else {
+        let rows_per_chunk = (h + threads - 1) / threads;
+        let chunks: Vec<&mut [f32]> = tmp.chunks_mut(w * rows_per_chunk).collect();
+        std::thread::scope(|scope| {
+            for (ci, chunk) in chunks.into_iter().enumerate() {
+                let src = gray;
+                let h_pass = &h_pass;
+                scope.spawn(move || {
+                    let y_start = ci * rows_per_chunk;
+                    for (ly, row) in chunk.chunks_mut(w).enumerate() {
+                        h_pass(src, row, y_start + ly);
+                    }
+                });
+            }
+        });
     }
     let mut out = vec![0.0f32; gray.len()];
-    for y in 0..h {
+    let v_pass = |src: &[f32], dst_row: &mut [f32], y: usize| {
         for x in 0..w {
             let mut acc = 0.0f32;
             for (k, &kv) in kernel.iter().enumerate() {
                 let sy = reflect101(y as i64 + k as i64 - r, h as i64);
-                acc += kv * tmp[sy * w + x];
+                acc += kv * src[sy * w + x];
             }
-            out[y * w + x] = acc;
+            dst_row[x] = acc;
         }
+    };
+    if threads <= 1 {
+        for y in 0..h {
+            let (head, _) = out.split_at_mut((y + 1) * w);
+            v_pass(&tmp, &mut head[y * w..], y);
+        }
+    } else {
+        let rows_per_chunk = (h + threads - 1) / threads;
+        let chunks: Vec<&mut [f32]> = out.chunks_mut(w * rows_per_chunk).collect();
+        std::thread::scope(|scope| {
+            for (ci, chunk) in chunks.into_iter().enumerate() {
+                let src = &tmp;
+                let v_pass = &v_pass;
+                scope.spawn(move || {
+                    let y_start = ci * rows_per_chunk;
+                    for (ly, row) in chunk.chunks_mut(w).enumerate() {
+                        v_pass(src, row, y_start + ly);
+                    }
+                });
+            }
+        });
     }
     out
 }
@@ -354,52 +411,159 @@ pub fn detect_features(gray: &[f32], w: usize, h: usize, max_features: usize) ->
     // sums (the MVP recomputed gradients inside every window).
     let mut gx_plane = vec![0.0f32; w * h];
     let mut gy_plane = vec![0.0f32; w * h];
-    for y in 0..h {
-        let yu = reflect101(y as i64 - 1, h as i64);
-        let yd = reflect101(y as i64 + 1, h as i64);
-        for x in 0..w {
-            let xl = reflect101(x as i64 - 1, w as i64);
-            let xr = reflect101(x as i64 + 1, w as i64);
-            gx_plane[y * w + x] = img[y * w + xr] - img[y * w + xl];
-            gy_plane[y * w + x] = img[yd * w + x] - img[yu * w + x];
+    let grad_threads = row_threads(h);
+    if grad_threads <= 1 {
+        for y in 0..h {
+            let yu = reflect101(y as i64 - 1, h as i64);
+            let yd = reflect101(y as i64 + 1, h as i64);
+            for x in 0..w {
+                let xl = reflect101(x as i64 - 1, w as i64);
+                let xr = reflect101(x as i64 + 1, w as i64);
+                gx_plane[y * w + x] = img[y * w + xr] - img[y * w + xl];
+                gy_plane[y * w + x] = img[yd * w + x] - img[yu * w + x];
+            }
         }
+    } else {
+        let rows_per_chunk = (h + grad_threads - 1) / grad_threads;
+        let pairs: Vec<(&mut [f32], &mut [f32])> = gx_plane
+            .chunks_mut(w * rows_per_chunk)
+            .zip(gy_plane.chunks_mut(w * rows_per_chunk))
+            .collect();
+        std::thread::scope(|scope| {
+            for (ci, (gx_chunk, gy_chunk)) in pairs.into_iter().enumerate() {
+                let src = &img;
+                scope.spawn(move || {
+                    let y_start = ci * rows_per_chunk;
+                    for (ly, (gx_row, gy_row)) in gx_chunk
+                        .chunks_mut(w)
+                        .zip(gy_chunk.chunks_mut(w))
+                        .enumerate()
+                    {
+                        let y = y_start + ly;
+                        let yu = reflect101(y as i64 - 1, h as i64);
+                        let yd = reflect101(y as i64 + 1, h as i64);
+                        for x in 0..w {
+                            let xl = reflect101(x as i64 - 1, w as i64);
+                            let xr = reflect101(x as i64 + 1, w as i64);
+                            gx_row[x] = src[y * w + xr] - src[y * w + xl];
+                            gy_row[x] = src[yd * w + x] - src[yu * w + x];
+                        }
+                    }
+                });
+            }
+        });
     }
     let box5 = [1.0f32; 5];
     let prod = |a: &[f32], b: &[f32]| -> Vec<f32> {
-        a.iter().zip(b.iter()).map(|(x, y)| x * y).collect()
+        let mut out = vec![0.0f32; a.len()];
+        let threads = row_threads(h);
+        if threads <= 1 || a.is_empty() {
+            for i in 0..a.len() {
+                out[i] = a[i] * b[i];
+            }
+        } else {
+            let per = (a.len() + threads - 1) / threads;
+            let triples: Vec<(&mut [f32], &[f32], &[f32])> = out
+                .chunks_mut(per)
+                .zip(a.chunks(per))
+                .zip(b.chunks(per))
+                .map(|((o, aa), bb)| (o, aa, bb))
+                .collect();
+            std::thread::scope(|scope| {
+                for (o, aa, bb) in triples {
+                    scope.spawn(move || {
+                        for i in 0..o.len() {
+                            o[i] = aa[i] * bb[i];
+                        }
+                    });
+                }
+            });
+        }
+        out
     };
     let sxx = blur_separable(&prod(&gx_plane, &gx_plane), w, h, &box5);
     let syy = blur_separable(&prod(&gy_plane, &gy_plane), w, h, &box5);
     let sxy = blur_separable(&prod(&gx_plane, &gy_plane), w, h, &box5);
     let mut response = vec![0.0f32; w * h];
-    for i in 0..w * h {
-        let det = sxx[i] * syy[i] - sxy[i] * sxy[i];
-        let trace = sxx[i] + syy[i];
-        response[i] = det - 0.04 * trace * trace;
+    {
+        let threads = row_threads(h);
+        if threads <= 1 || response.is_empty() {
+            for i in 0..w * h {
+                let det = sxx[i] * syy[i] - sxy[i] * sxy[i];
+                let trace = sxx[i] + syy[i];
+                response[i] = det - 0.04 * trace * trace;
+            }
+        } else {
+            let per = (w * h + threads - 1) / threads;
+            let quads: Vec<(&mut [f32], &[f32], &[f32], &[f32])> = response
+                .chunks_mut(per)
+                .zip(sxx.chunks(per))
+                .zip(syy.chunks(per))
+                .zip(sxy.chunks(per))
+                .map(|(((o, a), b), c)| (o, a, b, c))
+                .collect();
+            std::thread::scope(|scope| {
+                for (o, a, b, c) in quads {
+                    scope.spawn(move || {
+                        for i in 0..o.len() {
+                            let det = a[i] * b[i] - c[i] * c[i];
+                            let trace = a[i] + b[i];
+                            o[i] = det - 0.04 * trace * trace;
+                        }
+                    });
+                }
+            });
+        }
     }
     // Local maxima (3x3), sorted by response, greedy min-distance 8 px.
-    let mut candidates: Vec<(usize, f32)> = Vec::new();
-    for y in 20..h.saturating_sub(20) {
-        for x in 20..w.saturating_sub(20) {
-            let r = response[y * w + x];
-            if r <= 0.0 {
-                continue;
-            }
-            let mut is_max = true;
-            for dy in -1i64..=1 {
-                for dx in -1i64..=1 {
-                    if dx == 0 && dy == 0 {
-                        continue;
-                    }
-                    if response[(y as i64 + dy) as usize * w + (x as i64 + dx) as usize] > r {
-                        is_max = false;
+    // Row-chunk scan; chunk results are concatenated in row order so the
+    // candidate sequence (and the stable sort below) is unchanged.
+    let scan_rows = |y0: usize, y1: usize, response: &[f32]| -> Vec<(usize, f32)> {
+        let mut out = Vec::new();
+        for y in y0..y1 {
+            for x in 20..w.saturating_sub(20) {
+                let r = response[y * w + x];
+                if r <= 0.0 {
+                    continue;
+                }
+                let mut is_max = true;
+                for dy in -1i64..=1 {
+                    for dx in -1i64..=1 {
+                        if dx == 0 && dy == 0 {
+                            continue;
+                        }
+                        if response[(y as i64 + dy) as usize * w + (x as i64 + dx) as usize] > r {
+                            is_max = false;
+                        }
                     }
                 }
-            }
-            if is_max {
-                candidates.push((y * w + x, r));
+                if is_max {
+                    out.push((y * w + x, r));
+                }
             }
         }
+        out
+    };
+    let (y_lo, y_hi) = (20usize, h.saturating_sub(20));
+    let mut candidates: Vec<(usize, f32)> = Vec::new();
+    let scan_threads = row_threads(h);
+    if scan_threads <= 1 || y_hi <= y_lo {
+        candidates = scan_rows(y_lo, y_hi, &response);
+    } else {
+        let rows_per_chunk = ((y_hi - y_lo) + scan_threads - 1) / scan_threads;
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            let mut y = y_lo;
+            while y < y_hi {
+                let y1 = (y + rows_per_chunk).min(y_hi);
+                let resp = &response;
+                handles.push(scope.spawn(move || scan_rows(y, y1, resp)));
+                y = y1;
+            }
+            for hd in handles {
+                candidates.extend(hd.join().expect("scan thread panicked"));
+            }
+        });
     }
     candidates.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
     let mut points: Vec<(usize, usize)> = Vec::new();
@@ -751,15 +915,38 @@ pub fn warp_affine_cubic_replicate_blur(
                     + inside(x0 + 1, y0) * fx * (1.0 - fy)
                     + inside(x0, y0 + 1) * (1.0 - fx) * fy
                     + inside(x0 + 1, y0 + 1) * fx * fy;
+                // Tap coordinates/weights hoisted out of the channel loop
+                // (same products and summation order as before).
+                let xs = [
+                    reflect101(x0 - 1, w as i64),
+                    reflect101(x0, w as i64),
+                    reflect101(x0 + 1, w as i64),
+                    reflect101(x0 + 2, w as i64),
+                ];
+                let ys = [
+                    reflect101(y0 - 1, h as i64),
+                    reflect101(y0, h as i64),
+                    reflect101(y0 + 1, h as i64),
+                    reflect101(y0 + 2, h as i64),
+                ];
+                let wx = [
+                    cubic_kernel(sxf - (x0 - 1) as f32),
+                    cubic_kernel(sxf - x0 as f32),
+                    cubic_kernel(sxf - (x0 + 1) as f32),
+                    cubic_kernel(sxf - (x0 + 2) as f32),
+                ];
+                let wy = [
+                    cubic_kernel(syf - (y0 - 1) as f32),
+                    cubic_kernel(syf - y0 as f32),
+                    cubic_kernel(syf - (y0 + 1) as f32),
+                    cubic_kernel(syf - (y0 + 2) as f32),
+                ];
                 for c in 0..ch {
                     let mut acc = 0.0f32;
-                    for dy in -1i64..=2 {
-                        let yy = reflect101(y0 + dy, h as i64);
-                        let wy = cubic_kernel(syf - (y0 + dy) as f32);
-                        for dx in -1i64..=2 {
-                            let xx = reflect101(x0 + dx, w as i64);
-                            let wx = cubic_kernel(sxf - (x0 + dx) as f32);
-                            acc += wx * wy * src[(yy * w + xx) * ch + c];
+                    for dy in 0..4 {
+                        let row_base = ys[dy] * w;
+                        for dx in 0..4 {
+                            acc += wx[dx] * wy[dy] * src[(row_base + xs[dx]) * ch + c];
                         }
                     }
                     warped[(ly * w + x) * ch + c] = acc;
@@ -796,13 +983,9 @@ pub fn warp_affine_cubic_replicate_blur(
     for kv in &mut kernel {
         *kv /= sum;
     }
-    let warped_img = ImageF32 {
-        width: img.width,
-        height: img.height,
-        channels: img.channels,
-        data: warped.clone(),
-    };
-    let blurred = gaussian_blur_generic(&warped_img, &kernel).data;
+    // Blur values only where coverage is zero (bit-identical to blurring
+    // the whole warped frame and copying those pixels).
+    let blurred = gaussian_blur_uncovered(&warped, w, h, ch, &kernel, &coverage);
     let mut out = warped;
     for pixel in 0..w * h {
         if coverage[pixel] == 0.0 {

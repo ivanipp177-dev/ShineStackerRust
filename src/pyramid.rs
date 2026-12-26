@@ -111,6 +111,18 @@ pub(crate) fn reflect101(index: i64, size: i64) -> usize {
     if size <= 1 {
         return 0;
     }
+    // Fast paths covering the near-range indices every blur tap produces
+    // (same mapping as the general period fold below, just without the
+    // modulo in the common case).
+    if index >= 0 && index < size {
+        return index as usize;
+    }
+    if index < 0 && index >= -(size - 1) {
+        return (-index) as usize;
+    }
+    if index >= size && index <= 2 * size - 2 {
+        return (2 * size - 2 - index) as usize;
+    }
     let period = 2 * size - 2;
     let m = index.rem_euclid(period);
     if m < size {
@@ -136,22 +148,102 @@ fn convolve(img: &ImageF32, kernel: [f32; 5]) -> ImageF32 {
     gaussian_blur_generic(img, &kernel)
 }
 
+fn blur_threads(h: usize) -> usize {
+    if h < 128 {
+        1
+    } else {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(8)
+            .min(h)
+    }
+}
+
 /// Gaussian blur (generating kernel) followed by 2x downsampling.
-fn reduce_layer(img: &ImageF32, kernel: [f32; 5]) -> ImageF32 {
-    let blurred = convolve(img, kernel);
+/// Fused form: horizontal pass computes only even columns, vertical
+/// pass only even rows - the kept values are bit-identical to blurring
+/// the whole image and decimating (same tap order per output value).
+pub(crate) fn reduce_layer(img: &ImageF32, kernel: [f32; 5]) -> ImageF32 {
     let (w, h, ch) = (
-        blurred.width_usize(),
-        blurred.height_usize(),
-        blurred.channels as usize,
+        img.width_usize(),
+        img.height_usize(),
+        img.channels as usize,
     );
     let (ow, oh) = ((w + 1) / 2, (h + 1) / 2);
-    let mut data = vec![0.0f32; ow * oh * ch];
-    for y in 0..oh {
-        for x in 0..ow {
+    let r = (kernel.len() / 2) as i64;
+    let threads = blur_threads(h);
+    // Horizontal pass into tmp (only even columns are ever read).
+    let mut tmp = vec![0.0f32; img.data.len()];
+    let h_pass = |src: &[f32], dst_row: &mut [f32], y: usize| {
+        for x in (0..w).step_by(2) {
             for c in 0..ch {
-                data[(y * ow + x) * ch + c] = blurred.data[(2 * y * w + 2 * x) * ch + c];
+                let mut acc = 0.0f32;
+                for (k, &kv) in kernel.iter().enumerate() {
+                    let sx = reflect101(x as i64 + k as i64 - r, w as i64);
+                    acc += kv * src[(y * w + sx) * ch + c];
+                }
+                dst_row[x * ch + c] = acc;
             }
         }
+    };
+    if threads <= 1 {
+        for y in 0..h {
+            let (head, _) = tmp.split_at_mut((y + 1) * w * ch);
+            h_pass(&img.data, &mut head[y * w * ch..], y);
+        }
+    } else {
+        let rows_per_chunk = (h + threads - 1) / threads;
+        let chunks: Vec<&mut [f32]> = tmp.chunks_mut(w * ch * rows_per_chunk).collect();
+        std::thread::scope(|scope| {
+            for (ci, chunk) in chunks.into_iter().enumerate() {
+                let src = &img.data;
+                let h_pass = &h_pass;
+                scope.spawn(move || {
+                    let y_start = ci * rows_per_chunk;
+                    for (ly, row) in chunk.chunks_mut(w * ch).enumerate() {
+                        h_pass(src, row, y_start + ly);
+                    }
+                });
+            }
+        });
+    }
+    // Vertical pass: only even rows, only even columns of tmp.
+    let mut data = vec![0.0f32; ow * oh * ch];
+    let v_pass = |src: &[f32], dst_row: &mut [f32], oy: usize| {
+        let y = 2 * oy;
+        for x in 0..ow {
+            for c in 0..ch {
+                let mut acc = 0.0f32;
+                for (k, &kv) in kernel.iter().enumerate() {
+                    let sy = reflect101(y as i64 + k as i64 - r, h as i64);
+                    acc += kv * src[(sy * w + 2 * x) * ch + c];
+                }
+                dst_row[x * ch + c] = acc;
+            }
+        }
+    };
+    let vthreads = blur_threads(oh);
+    if vthreads <= 1 {
+        for oy in 0..oh {
+            let (head, _) = data.split_at_mut((oy + 1) * ow * ch);
+            v_pass(&tmp, &mut head[oy * ow * ch..], oy);
+        }
+    } else {
+        let rows_per_chunk = (oh + vthreads - 1) / vthreads;
+        let chunks: Vec<&mut [f32]> = data.chunks_mut(ow * ch * rows_per_chunk).collect();
+        std::thread::scope(|scope| {
+            for (ci, chunk) in chunks.into_iter().enumerate() {
+                let src = &tmp;
+                let v_pass = &v_pass;
+                scope.spawn(move || {
+                    let oy_start = ci * rows_per_chunk;
+                    for (ly, row) in chunk.chunks_mut(ow * ch).enumerate() {
+                        v_pass(src, row, oy_start + ly);
+                    }
+                });
+            }
+        });
     }
     ImageF32 {
         width: ow as u32,
@@ -162,35 +254,105 @@ fn reduce_layer(img: &ImageF32, kernel: [f32; 5]) -> ImageF32 {
 }
 
 /// 2x upsampling (zero insertion) followed by blur with factor 4.
-fn expand_layer(img: &ImageF32, kernel: [f32; 5]) -> ImageF32 {
+/// Computed directly on the source grid: taps landing on inserted
+/// zeros contribute exactly 0.0 and are skipped (same non-zero tap
+/// order per output value as the upsampled blur, so results are
+/// bit-identical); the factor 4 is applied per output element.
+pub(crate) fn expand_layer(img: &ImageF32, kernel: [f32; 5]) -> ImageF32 {
     let (w, h, ch) = (
         img.width_usize(),
         img.height_usize(),
         img.channels as usize,
     );
     let (ow, oh) = (2 * w, 2 * h);
-    let mut up = vec![0.0f32; ow * oh * ch];
-    for y in 0..h {
-        for x in 0..w {
+    let r = (kernel.len() / 2) as i64;
+    // Horizontal pass over source rows into tmp (h rows x ow cols);
+    // odd rows of the virtual upsampled image blur to exactly 0 and
+    // are never materialised.
+    let mut tmp = vec![0.0f32; h * ow * ch];
+    let h_pass = |src: &[f32], dst_row: &mut [f32], y: usize| {
+        for x in 0..ow {
             for c in 0..ch {
-                up[(2 * y * ow + 2 * x) * ch + c] = img.data[(y * w + x) * ch + c];
+                let mut acc = 0.0f32;
+                for (k, &kv) in kernel.iter().enumerate() {
+                    let sx = reflect101(x as i64 + k as i64 - r, ow as i64);
+                    if sx % 2 == 0 {
+                        acc += kv * src[(y * w + sx / 2) * ch + c];
+                    }
+                }
+                dst_row[x * ch + c] = acc;
             }
         }
+    };
+    let hthreads = blur_threads(h);
+    if hthreads <= 1 {
+        for y in 0..h {
+            let (head, _) = tmp.split_at_mut((y + 1) * ow * ch);
+            h_pass(&img.data, &mut head[y * ow * ch..], y);
+        }
+    } else {
+        let rows_per_chunk = (h + hthreads - 1) / hthreads;
+        let chunks: Vec<&mut [f32]> = tmp.chunks_mut(ow * ch * rows_per_chunk).collect();
+        std::thread::scope(|scope| {
+            for (ci, chunk) in chunks.into_iter().enumerate() {
+                let src = &img.data;
+                let h_pass = &h_pass;
+                scope.spawn(move || {
+                    let y_start = ci * rows_per_chunk;
+                    for (ly, row) in chunk.chunks_mut(ow * ch).enumerate() {
+                        h_pass(src, row, y_start + ly);
+                    }
+                });
+            }
+        });
     }
-    let up_img = ImageF32 {
+    // Vertical pass to the expanded size, factor 4 per element.
+    let mut data = vec![0.0f32; ow * oh * ch];
+    let v_pass = |src: &[f32], dst_row: &mut [f32], oy: usize| {
+        for x in 0..ow {
+            for c in 0..ch {
+                let mut acc = 0.0f32;
+                for (k, &kv) in kernel.iter().enumerate() {
+                    let sy = reflect101(oy as i64 + k as i64 - r, oh as i64);
+                    if sy % 2 == 0 {
+                        acc += kv * src[((sy / 2) * ow + x) * ch + c];
+                    }
+                }
+                dst_row[x * ch + c] = acc * 4.0;
+            }
+        }
+    };
+    let vthreads = blur_threads(oh);
+    if vthreads <= 1 {
+        for oy in 0..oh {
+            let (head, _) = data.split_at_mut((oy + 1) * ow * ch);
+            v_pass(&tmp, &mut head[oy * ow * ch..], oy);
+        }
+    } else {
+        let rows_per_chunk = (oh + vthreads - 1) / vthreads;
+        let chunks: Vec<&mut [f32]> = data.chunks_mut(ow * ch * rows_per_chunk).collect();
+        std::thread::scope(|scope| {
+            for (ci, chunk) in chunks.into_iter().enumerate() {
+                let src = &tmp;
+                let v_pass = &v_pass;
+                scope.spawn(move || {
+                    let oy_start = ci * rows_per_chunk;
+                    for (ly, row) in chunk.chunks_mut(ow * ch).enumerate() {
+                        v_pass(src, row, oy_start + ly);
+                    }
+                });
+            }
+        });
+    }
+    ImageF32 {
         width: ow as u32,
         height: oh as u32,
         channels: img.channels,
-        data: up,
-    };
-    let mut blurred = convolve(&up_img, kernel);
-    for v in &mut blurred.data {
-        *v *= 4.0;
+        data,
     }
-    blurred
 }
 
-fn crop(img: &ImageF32, width: usize, height: usize) -> ImageF32 {
+pub(crate) fn crop(img: &ImageF32, width: usize, height: usize) -> ImageF32 {
     if img.width_usize() == width && img.height_usize() == height {
         return img.clone();
     }
@@ -212,7 +374,7 @@ fn crop(img: &ImageF32, width: usize, height: usize) -> ImageF32 {
 }
 
 /// Grayscale conversion of the first three channels (single channel copies).
-fn gray_image(img: &ImageF32, order: ChannelOrder) -> Vec<f32> {
+pub(crate) fn gray_image(img: &ImageF32, order: ChannelOrder) -> Vec<f32> {
     let (w, h, ch) = (
         img.width_usize(),
         img.height_usize(),
@@ -408,10 +570,120 @@ fn requested_levels(width: u32, height: u32, min_size: u32) -> usize {
     }
 }
 
+/// `base - expand(upper)` cropped to base dims, fused: expanded values
+/// are computed only inside the base rectangle and subtracted on write
+/// (bit-identical to expand + crop + subtract).
+pub(crate) fn expand_subtract(upper: &ImageF32, base: &ImageF32, kernel: [f32; 5]) -> ImageF32 {
+    let (w, h, ch) = (
+        upper.width_usize(),
+        upper.height_usize(),
+        upper.channels as usize,
+    );
+    let (bw, bh) = (base.width_usize(), base.height_usize());
+    let (ow, oh) = (2 * w, 2 * h);
+    let r = (kernel.len() / 2) as i64;
+    // Horizontal pass over upper rows into tmp (h rows x bw cols).
+    let mut tmp = vec![0.0f32; h * bw * ch];
+    let h_pass = |src: &[f32], dst_row: &mut [f32], y: usize| {
+        for x in 0..bw {
+            for c in 0..ch {
+                let mut acc = 0.0f32;
+                for (k, &kv) in kernel.iter().enumerate() {
+                    let sx = reflect101(x as i64 + k as i64 - r, ow as i64);
+                    if sx % 2 == 0 {
+                        acc += kv * src[(y * w + sx / 2) * ch + c];
+                    }
+                }
+                dst_row[x * ch + c] = acc;
+            }
+        }
+    };
+    let hthreads = blur_threads(h);
+    if hthreads <= 1 {
+        for y in 0..h {
+            let (head, _) = tmp.split_at_mut((y + 1) * bw * ch);
+            h_pass(&upper.data, &mut head[y * bw * ch..], y);
+        }
+    } else {
+        let rows_per_chunk = (h + hthreads - 1) / hthreads;
+        let chunks: Vec<&mut [f32]> = tmp.chunks_mut(bw * ch * rows_per_chunk).collect();
+        std::thread::scope(|scope| {
+            for (ci, chunk) in chunks.into_iter().enumerate() {
+                let src = &upper.data;
+                let h_pass = &h_pass;
+                scope.spawn(move || {
+                    let y_start = ci * rows_per_chunk;
+                    for (ly, row) in chunk.chunks_mut(bw * ch).enumerate() {
+                        h_pass(src, row, y_start + ly);
+                    }
+                });
+            }
+        });
+    }
+    // Vertical pass with subtraction on write.
+    let mut data = vec![0.0f32; bw * bh * ch];
+    let v_pass = |src: &[f32], dst_row: &mut [f32], base_row: &[f32], oy: usize| {
+        for x in 0..bw {
+            for c in 0..ch {
+                let mut acc = 0.0f32;
+                for (k, &kv) in kernel.iter().enumerate() {
+                    let sy = reflect101(oy as i64 + k as i64 - r, oh as i64);
+                    if sy % 2 == 0 {
+                        acc += kv * src[((sy / 2) * bw + x) * ch + c];
+                    }
+                }
+                dst_row[x * ch + c] = base_row[x * ch + c] - acc * 4.0;
+            }
+        }
+    };
+    let vthreads = blur_threads(bh);
+    if vthreads <= 1 {
+        for oy in 0..bh {
+            let (head, _) = data.split_at_mut((oy + 1) * bw * ch);
+            v_pass(
+                &tmp,
+                &mut head[oy * bw * ch..],
+                &base.data[oy * bw * ch..(oy + 1) * bw * ch],
+                oy,
+            );
+        }
+    } else {
+        let rows_per_chunk = (bh + vthreads - 1) / vthreads;
+        let pairs: Vec<(&mut [f32], &[f32])> = data
+            .chunks_mut(bw * ch * rows_per_chunk)
+            .zip(base.data.chunks(bw * ch * rows_per_chunk))
+            .collect();
+        std::thread::scope(|scope| {
+            for (ci, (dchunk, bchunk)) in pairs.into_iter().enumerate() {
+                let src = &tmp;
+                let v_pass = &v_pass;
+                scope.spawn(move || {
+                    let oy_start = ci * rows_per_chunk;
+                    for (ly, (drow, brow)) in dchunk
+                        .chunks_mut(bw * ch)
+                        .zip(bchunk.chunks(bw * ch))
+                        .enumerate()
+                    {
+                        v_pass(src, drow, brow, oy_start + ly);
+                    }
+                });
+            }
+        });
+    }
+    ImageF32 {
+        width: base.width,
+        height: base.height,
+        channels: upper.channels,
+        data,
+    }
+}
+
 /// Gaussian pyramid, then Laplacian pyramid in coarse-to-fine order:
 /// `lap[levels]` is the coarsest Gaussian, `lap[i]` the detail at level i.
-fn laplacian_pyramid(img: &ImageF32, levels: usize, kernel: [f32; 5]) -> Vec<ImageF32> {
-    let mut gauss: Vec<ImageF32> = vec![img.clone()];
+/// Takes ownership of the level-0 image (streaming callers pass their
+/// converted frame straight in instead of cloning it).
+fn laplacian_pyramid(img: ImageF32, levels: usize, kernel: [f32; 5]) -> Vec<ImageF32> {
+    let mut gauss: Vec<ImageF32> = vec![img];
     for _ in 0..levels {
         let next = reduce_layer(gauss.last().expect("gauss non-empty"), kernel);
         if next.width.min(next.height) < 4 {
@@ -422,29 +694,13 @@ fn laplacian_pyramid(img: &ImageF32, levels: usize, kernel: [f32; 5]) -> Vec<Ima
     let last = gauss.len() - 1;
     let mut lap: Vec<ImageF32> = Vec::with_capacity(gauss.len());
     for i in 0..last {
-        let expanded = crop(
-            &expand_layer(&gauss[i + 1], kernel),
-            gauss[i].width_usize(),
-            gauss[i].height_usize(),
-        );
-        let data: Vec<f32> = gauss[i]
-            .data
-            .iter()
-            .zip(&expanded.data)
-            .map(|(g, e)| g - e)
-            .collect();
-        lap.push(ImageF32 {
-            width: gauss[i].width,
-            height: gauss[i].height,
-            channels: gauss[i].channels,
-            data,
-        });
+        lap.push(expand_subtract(&gauss[i + 1], &gauss[i], kernel));
     }
     lap.push(gauss[last].clone());
     lap
 }
 
-fn premultiply_alpha(img: &ImageF32, max_pixel_value: f32) -> ImageF32 {
+pub(crate) fn premultiply_alpha(img: &ImageF32, max_pixel_value: f32) -> ImageF32 {
     if img.channels != 4 {
         return img.clone();
     }
@@ -461,7 +717,7 @@ fn premultiply_alpha(img: &ImageF32, max_pixel_value: f32) -> ImageF32 {
     }
 }
 
-fn unpremultiply_alpha(img: &ImageF32, max_pixel_value: f32) -> ImageF32 {
+pub(crate) fn unpremultiply_alpha(img: &ImageF32, max_pixel_value: f32) -> ImageF32 {
     if img.channels != 4 {
         return img.clone();
     }
@@ -535,7 +791,7 @@ pub fn pyramid_fusion(
         } else {
             frame
         };
-        all_laplacians.push(laplacian_pyramid(src, levels, kernel));
+        all_laplacians.push(laplacian_pyramid(src.clone(), levels, kernel));
         report(
             progress,
             i + 1,
@@ -713,9 +969,181 @@ pub(crate) fn gaussian_blur_generic(img: &ImageF32, kernel: &[f32]) -> ImageF32 
     }
 }
 
+/// Blur values only where `coverage == 0.0` (warp replicate-blur fill).
+///
+/// The horizontal pass is computed only for the column intervals that can
+/// influence an uncovered pixel (per-row runs of uncovered pixels,
+/// expanded by the kernel radius and merged over the vertical window);
+/// the vertical pass only at uncovered pixels. Accumulation order per
+/// output value matches [`gaussian_blur_generic`], so the returned
+/// values at uncovered pixels are bit-identical to a full-frame blur.
+pub(crate) fn gaussian_blur_uncovered(
+    src: &[f32],
+    width: usize,
+    height: usize,
+    channels: usize,
+    kernel: &[f32],
+    coverage: &[f32],
+) -> Vec<f32> {
+    let (w, h, ch) = (width, height, channels);
+    let npix = w * h;
+    let mut out = vec![0.0f32; src.len()];
+    if src.len() != npix * ch || coverage.len() != npix || kernel.is_empty() || w == 0 || h == 0 {
+        return out;
+    }
+    let r = (kernel.len() / 2) as i64;
+    // Uncovered runs per row: inclusive [x0, x1] ranges.
+    let mut runs: Vec<Vec<(u32, u32)>> = vec![Vec::new(); h];
+    let mut any = false;
+    for y in 0..h {
+        let mut x = 0usize;
+        while x < w {
+            if coverage[y * w + x] == 0.0 {
+                let x0 = x;
+                while x < w && coverage[y * w + x] == 0.0 {
+                    x += 1;
+                }
+                runs[y].push((x0 as u32, (x - 1) as u32));
+                any = true;
+            } else {
+                x += 1;
+            }
+        }
+    }
+    if !any {
+        return out;
+    }
+    let threads = if h < 128 {
+        1
+    } else {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(8)
+            .min(h)
+    };
+    let row_len = w * ch;
+    // Horizontal pass into tmp: only rows/intervals that can reach an
+    // uncovered pixel through the vertical pass.
+    let mut tmp = vec![0.0f32; src.len()];
+    let h_row = |src: &[f32], tmp_row: &mut [f32], y: usize, runs: &[Vec<(u32, u32)>]| {
+        let mut intervals: Vec<(i64, i64)> = Vec::new();
+        for yy in (y as i64 - r)..=(y as i64 + r) {
+            if yy < 0 || yy >= h as i64 {
+                continue;
+            }
+            for &(x0, x1) in &runs[yy as usize] {
+                intervals.push((
+                    (x0 as i64 - r).max(0),
+                    (x1 as i64 + r).min(w as i64 - 1),
+                ));
+            }
+        }
+        if intervals.is_empty() {
+            return;
+        }
+        intervals.sort_unstable();
+        let mut merged: Vec<(i64, i64)> = Vec::with_capacity(intervals.len());
+        for iv in intervals {
+            match merged.last_mut() {
+                Some(last) if iv.0 <= last.1 + 1 => {
+                    if iv.1 > last.1 {
+                        last.1 = iv.1;
+                    }
+                }
+                _ => merged.push(iv),
+            }
+        }
+        for &(xa, xb) in &merged {
+            for x in xa..=xb {
+                for c in 0..ch {
+                    let mut acc = 0.0f32;
+                    for (k, &kv) in kernel.iter().enumerate() {
+                        let sx = reflect101(x + k as i64 - r, w as i64);
+                        acc += kv * src[(y * w + sx) * ch + c];
+                    }
+                    tmp_row[x as usize * ch + c] = acc;
+                }
+            }
+        }
+    };
+    if threads <= 1 {
+        for y in 0..h {
+            let (head, tail) = tmp.split_at_mut((y + 1) * row_len);
+            h_row(src, &mut head[y * row_len..], y, &runs);
+            let _ = tail;
+        }
+    } else {
+        let rows_per_chunk = (h + threads - 1) / threads;
+        let chunks: Vec<&mut [f32]> = tmp.chunks_mut(row_len * rows_per_chunk).collect();
+        std::thread::scope(|scope| {
+            for (ci, chunk) in chunks.into_iter().enumerate() {
+                let src = &src;
+                let runs = &runs;
+                scope.spawn(move || {
+                    let y_start = ci * rows_per_chunk;
+                    for (ly, row) in chunk.chunks_mut(row_len).enumerate() {
+                        h_row(src, row, y_start + ly, runs);
+                    }
+                });
+            }
+        });
+    }
+    // Vertical pass only at uncovered pixels.
+    let compute_pixel = |tmp: &[f32], px: usize| -> (usize, usize) {
+        ((px % w), (px / w))
+    };
+    if threads <= 1 {
+        for px in 0..npix {
+            if coverage[px] != 0.0 {
+                continue;
+            }
+            let (x, y) = compute_pixel(&tmp, px);
+            for c in 0..ch {
+                let mut acc = 0.0f32;
+                for (k, &kv) in kernel.iter().enumerate() {
+                    let sy = reflect101(y as i64 + k as i64 - r, h as i64);
+                    acc += kv * tmp[(sy * w + x) * ch + c];
+                }
+                out[px * ch + c] = acc;
+            }
+        }
+    } else {
+        let per = (npix + threads - 1) / threads;
+        let pairs: Vec<(&mut [f32], &[f32])> = out
+            .chunks_mut(per * ch)
+            .zip(coverage.chunks(per))
+            .collect();
+        std::thread::scope(|scope| {
+            for (ci, (ochunk, covchunk)) in pairs.into_iter().enumerate() {
+                let tmp = &tmp;
+                scope.spawn(move || {
+                    let start = ci * per;
+                    for (off, &cov) in covchunk.iter().enumerate() {
+                        if cov != 0.0 {
+                            continue;
+                        }
+                        let px = start + off;
+                        let (x, y) = (px % w, px / w);
+                        for c in 0..ch {
+                            let mut acc = 0.0f32;
+                            for (k, &kv) in kernel.iter().enumerate() {
+                                let sy = reflect101(y as i64 + k as i64 - r, h as i64);
+                                acc += kv * tmp[(sy * w + x) * ch + c];
+                            }
+                            ochunk[off * ch + c] = acc;
+                        }
+                    }
+                });
+            }
+        });
+    }
+    out
+}
+
 /// OpenCV-style Gaussian kernel for `GaussianBlur` with ksize (0,0):
 /// radius = ceil(3*sigma), weights exp(-t^2/(2 sigma^2)), normalised.
-fn gaussian_kernel_auto(sigma: f32) -> Vec<f32> {
+pub(crate) fn gaussian_kernel_auto(sigma: f32) -> Vec<f32> {
     let radius = (3.0 * sigma).ceil() as i64;
     let mut kernel = Vec::with_capacity((2 * radius + 1) as usize);
     let mut sum = 0.0f32;
@@ -741,16 +1169,35 @@ fn halo_scores(
     kernel: [f32; 5],
 ) -> Vec<Vec<f32>> {
     let finest = &lap[0];
-    let gray = gray_image(finest, params.channel_order);
-    let squared = ImageF32 {
-        width: finest.width,
-        height: finest.height,
-        channels: 1,
-        data: gray.iter().map(|&v| v * v).collect(),
+    // Squared gray plane fused in one pass (same weights and summation
+    // order as gray_image, then squared).
+    let squared = {
+        let fch = finest.channels as usize;
+        let npix = finest.width_usize() * finest.height_usize();
+        let mut sq = vec![0.0f32; npix];
+        if fch == 1 {
+            for i in 0..npix {
+                let v = finest.data[i];
+                sq[i] = v * v;
+            }
+        } else {
+            let [w0, w1, w2] = params.channel_order.gray_weights();
+            for i in 0..npix {
+                let base = i * fch;
+                let g =
+                    w0 * finest.data[base] + w1 * finest.data[base + 1] + w2 * finest.data[base + 2];
+                sq[i] = g * g;
+            }
+        }
+        ImageF32 {
+            width: finest.width,
+            height: finest.height,
+            channels: 1,
+            data: sq,
+        }
     };
     let energy0 = convolve(&squared, kernel).data;
     let mut scores: Vec<Vec<f32>> = Vec::with_capacity(lap.len());
-    scores.push(energy0.clone());
     // Unblurred cumulative support; blur is applied per level on top of
     // the reduced support (not fed back), matching Sharp's Score().
     let mut support_raw = ImageF32 {
@@ -759,6 +1206,7 @@ fn halo_scores(
         channels: 1,
         data: energy0.iter().map(|&v| v.max(0.0).sqrt()).collect(),
     };
+    scores.push(energy0);
     let blur_kernel = gaussian_kernel_auto(8.0);
     for level in 1..lap.len() {
         let reduced = crop(
@@ -766,12 +1214,11 @@ fn halo_scores(
             lap[level].width_usize(),
             lap[level].height_usize(),
         );
-        support_raw = reduced.clone();
-        if level > 0 {
-            scores.push(gaussian_blur_generic(&reduced, &blur_kernel).data);
-        } else {
-            scores.push(reduced.data);
-        }
+        // Loop levels are all > 0: score is the sigma=8 blur of the
+        // reduced support; the unblurred reduction feeds the next level.
+        let score = gaussian_blur_generic(&reduced, &blur_kernel).data;
+        support_raw = reduced;
+        scores.push(score);
     }
     scores
 }
@@ -827,7 +1274,7 @@ where
                 }
             }
         }
-        let lap = laplacian_pyramid(&frame, levels, kernel);
+        let lap = laplacian_pyramid(frame, levels, kernel);
         let scores = halo_scores(&lap, params, kernel);
         match (&mut fused, &mut best) {
             (None, None) => {
@@ -971,6 +1418,246 @@ pub fn pyramid_fusion_streaming(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expand_subtract_matches_naive() {
+        let mut state = 0xABCD_EF01u64;
+        let mut next = move || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((state >> 40) & 0xff) as f32
+        };
+        let kernel = gen_kernel_1d(0.4);
+        // Serial path: base 25x21, upper 13x11 (expand 26x22, crop to base).
+        let base = ImageF32 {
+            width: 25,
+            height: 21,
+            channels: 3,
+            data: (0..25 * 21 * 3).map(|_| next()).collect(),
+        };
+        let upper = ImageF32 {
+            width: 13,
+            height: 11,
+            channels: 3,
+            data: (0..13 * 11 * 3).map(|_| next()).collect(),
+        };
+        let expanded = expand_layer(&upper, kernel);
+        let mut reference = vec![0.0f32; 25 * 21 * 3];
+        for y in 0..21 {
+            for x in 0..25 {
+                for c in 0..3 {
+                    reference[(y * 25 + x) * 3 + c] =
+                        base.data[(y * 25 + x) * 3 + c] - expanded.data[(y * 26 + x) * 3 + c];
+                }
+            }
+        }
+        assert_eq!(expand_subtract(&upper, &base, kernel).data, reference);
+        // Parallel path: upper 17x140 -> expanded 34x280, base 33x279.
+        let base2 = ImageF32 {
+            width: 33,
+            height: 279,
+            channels: 3,
+            data: (0..33 * 279 * 3).map(|_| next()).collect(),
+        };
+        let upper2 = ImageF32 {
+            width: 17,
+            height: 140,
+            channels: 3,
+            data: (0..17 * 140 * 3).map(|_| next()).collect(),
+        };
+        let expanded2 = expand_layer(&upper2, kernel);
+        let mut reference2 = vec![0.0f32; 33 * 279 * 3];
+        for y in 0..279 {
+            for x in 0..33 {
+                for c in 0..3 {
+                    reference2[(y * 33 + x) * 3 + c] =
+                        base2.data[(y * 33 + x) * 3 + c] - expanded2.data[(y * 34 + x) * 3 + c];
+                }
+            }
+        }
+        assert_eq!(expand_subtract(&upper2, &base2, kernel).data, reference2);
+    }
+
+    #[test]
+    fn reduce_expand_match_naive() {
+        // Deterministic pseudo-random odd-size 37x23x3 image.
+        let (w, h, ch) = (37usize, 23usize, 3usize);
+        let mut state = 0x2545_F491u64;
+        let mut next = move || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((state >> 40) & 0xff) as f32
+        };
+        let data: Vec<f32> = (0..w * h * ch).map(|_| next()).collect();
+        let img = ImageF32 {
+            width: w as u32,
+            height: h as u32,
+            channels: ch as u8,
+            data: data.clone(),
+        };
+        let kernel = gen_kernel_1d(0.4);
+        // reduce == decimate(convolve(img)), bit-exact.
+        let blurred = convolve(&img, kernel);
+        let (ow, oh) = ((w + 1) / 2, (h + 1) / 2);
+        let mut reference = vec![0.0f32; ow * oh * ch];
+        for y in 0..oh {
+            for x in 0..ow {
+                for c in 0..ch {
+                    reference[(y * ow + x) * ch + c] = blurred.data[(2 * y * w + 2 * x) * ch + c];
+                }
+            }
+        }
+        let reduced = reduce_layer(&img, kernel);
+        assert_eq!(reduced.data, reference);
+        assert_eq!((reduced.width_usize(), reduced.height_usize()), (ow, oh));
+        // expand == 4 * convolve(zero-upsampled(img)), bit-exact.
+        let small = ImageF32 {
+            width: 13,
+            height: 11,
+            channels: 3,
+            data: (0..13 * 11 * 3).map(|_| next()).collect(),
+        };
+        let (sw2, sh2) = (26usize, 22usize);
+        let mut up = vec![0.0f32; sw2 * sh2 * 3];
+        for y in 0..11 {
+            for x in 0..13 {
+                for c in 0..3 {
+                    up[(2 * y * sw2 + 2 * x) * 3 + c] = small.data[(y * 13 + x) * 3 + c];
+                }
+            }
+        }
+        let up_img = ImageF32 {
+            width: sw2 as u32,
+            height: sh2 as u32,
+            channels: 3,
+            data: up,
+        };
+        let mut reference2 = convolve(&up_img, kernel).data;
+        for v in &mut reference2 {
+            *v *= 4.0;
+        }
+        let expanded = expand_layer(&small, kernel);
+        assert_eq!(expanded.data, reference2);
+        assert_eq!((expanded.width_usize(), expanded.height_usize()), (sw2, sh2));
+        // Parallel paths (h >= 128).
+        let (tw, th) = (31usize, 150usize);
+        let tall = ImageF32 {
+            width: tw as u32,
+            height: th as u32,
+            channels: 3,
+            data: (0..tw * th * 3).map(|_| next()).collect(),
+        };
+        let blurred_t = convolve(&tall, kernel);
+        let (trow, troh) = ((tw + 1) / 2, (th + 1) / 2);
+        let mut reference3 = vec![0.0f32; trow * troh * 3];
+        for y in 0..troh {
+            for x in 0..trow {
+                for c in 0..3 {
+                    reference3[(y * trow + x) * 3 + c] =
+                        blurred_t.data[(2 * y * tw + 2 * x) * 3 + c];
+                }
+            }
+        }
+        assert_eq!(reduce_layer(&tall, kernel).data, reference3);
+        let small_t = ImageF32 {
+            width: 17,
+            height: 140,
+            channels: 3,
+            data: (0..17 * 140 * 3).map(|_| next()).collect(),
+        };
+        let mut up2 = vec![0.0f32; 34 * 280 * 3];
+        for y in 0..140 {
+            for x in 0..17 {
+                for c in 0..3 {
+                    up2[(2 * y * 34 + 2 * x) * 3 + c] = small_t.data[(y * 17 + x) * 3 + c];
+                }
+            }
+        }
+        let mut reference4 = convolve(
+            &ImageF32 {
+                width: 34,
+                height: 280,
+                channels: 3,
+                data: up2,
+            },
+            kernel,
+        )
+        .data;
+        for v in &mut reference4 {
+            *v *= 4.0;
+        }
+        assert_eq!(expand_layer(&small_t, kernel).data, reference4);
+    }
+
+    #[test]
+    fn uncovered_blur_matches_full_blur() {
+        // Deterministic pseudo-random 41x31x3 image.
+        let (w, h, ch) = (41usize, 31usize, 3usize);
+        let mut state = 0x1234_5678u64;
+        let mut next = move || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((state >> 40) & 0xff) as f32
+        };
+        let data: Vec<f32> = (0..w * h * ch).map(|_| next()).collect();
+        let img = ImageF32 {
+            width: w as u32,
+            height: h as u32,
+            channels: ch as u8,
+            data: data.clone(),
+        };
+        let kernel = [0.02f32, 0.06, 0.12, 0.2, 0.2, 0.2, 0.12, 0.06, 0.02];
+        let mut coverage = vec![1.0f32; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                if x < 5 || x >= w - 3 || y >= h - 4 || y < 2 || (x + y) % 7 == 0 {
+                    coverage[y * w + x] = 0.0;
+                }
+            }
+        }
+        let full = gaussian_blur_generic(&img, &kernel);
+        let masked = gaussian_blur_uncovered(&data, w, h, ch, &kernel, &coverage);
+        for i in 0..w * h {
+            if coverage[i] == 0.0 {
+                for c in 0..ch {
+                    assert_eq!(masked[i * ch + c], full.data[i * ch + c], "pixel {i} ch {c}");
+                }
+            }
+        }
+        // No uncovered pixels -> no work, all-zero output.
+        let none = gaussian_blur_uncovered(&data, w, h, ch, &kernel, &vec![1.0f32; w * h]);
+        assert!(none.iter().all(|&v| v == 0.0));
+        // All uncovered -> identical to full blur everywhere.
+        let all = gaussian_blur_uncovered(&data, w, h, ch, &kernel, &vec![0.0f32; w * h]);
+        assert_eq!(all, full.data);
+        // Parallel path (h >= 128): narrow tall image.
+        let (w2, h2) = (20usize, 140usize);
+        let data2: Vec<f32> = (0..w2 * h2 * ch).map(|_| next()).collect();
+        let img2 = ImageF32 {
+            width: w2 as u32,
+            height: h2 as u32,
+            channels: ch as u8,
+            data: data2.clone(),
+        };
+        let mut cov2 = vec![1.0f32; w2 * h2];
+        for y in 0..h2 {
+            for x in 0..w2 {
+                if x < 3 || y % 9 == 0 {
+                    cov2[y * w2 + x] = 0.0;
+                }
+            }
+        }
+        let full2 = gaussian_blur_generic(&img2, &kernel);
+        let masked2 = gaussian_blur_uncovered(&data2, w2, h2, ch, &kernel, &cov2);
+        for i in 0..w2 * h2 {
+            if cov2[i] == 0.0 {
+                for c in 0..ch {
+                    assert_eq!(
+                        masked2[i * ch + c],
+                        full2.data[i * ch + c],
+                        "parallel pixel {i} ch {c}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn reflect101_edges() {
