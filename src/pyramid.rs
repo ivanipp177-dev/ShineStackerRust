@@ -341,10 +341,10 @@ fn deviation_map(quantized: &[u32], width: usize, height: usize, window: usize) 
 /// to grayscale and quantized to the input dtype range (truncation),
 /// exactly like the upstream `astype(dtype)` step.
 fn get_fused_base(
-    bases: &[ImageF32],
+    bases: &[&ImageF32],
     params: &PyramidParams,
 ) -> ImageF32 {
-    let first = &bases[0];
+    let first = bases[0];
     let (w, h, ch) = (
         first.width_usize(),
         first.height_usize(),
@@ -391,15 +391,18 @@ fn get_fused_base(
 }
 
 /// Fuse one Laplacian level by per-pixel energy `convolve(gray^2)` winner.
-fn fuse_laplacian_level(levels: &[ImageF32], kernel: [f32; 5], order: ChannelOrder) -> ImageF32 {
-    let first = &levels[0];
+/// Energies are reduced on the fly (only the running argmax is kept), so a
+/// level with N frames costs one energy plane, not N.
+fn fuse_laplacian_level(levels: &[&ImageF32], kernel: [f32; 5], order: ChannelOrder) -> ImageF32 {
+    let first = levels[0];
     let (w, h, ch) = (
         first.width_usize(),
         first.height_usize(),
         first.channels as usize,
     );
-    let mut energies: Vec<Vec<f32>> = Vec::with_capacity(levels.len());
-    for level_img in levels {
+    let mut best_energy = vec![f32::NEG_INFINITY; w * h];
+    let mut best_layer = vec![0u32; w * h];
+    for (layer_idx, level_img) in levels.iter().enumerate() {
         let gray = gray_image(level_img, order);
         let squared = ImageF32 {
             width: level_img.width,
@@ -407,19 +410,20 @@ fn fuse_laplacian_level(levels: &[ImageF32], kernel: [f32; 5], order: ChannelOrd
             channels: 1,
             data: gray.iter().map(|&v| v * v).collect(),
         };
-        energies.push(convolve(&squared, kernel).data);
+        let energy = convolve(&squared, kernel).data;
+        for pixel in 0..w * h {
+            if energy[pixel] > best_energy[pixel] {
+                best_energy[pixel] = energy[pixel];
+                best_layer[pixel] = layer_idx as u32;
+            }
+        }
     }
     let mut data = vec![0.0f32; w * h * ch];
     for pixel in 0..w * h {
-        let mut best = 0usize;
-        for layer in 1..levels.len() {
-            if energies[layer][pixel] > energies[best][pixel] {
-                best = layer;
-            }
-        }
+        let src = levels[best_layer[pixel] as usize];
         for c in 0..ch {
             let idx = pixel * ch + c;
-            data[idx] = levels[best].data[idx];
+            data[idx] = src.data[idx];
         }
     }
     ImageF32 {
@@ -562,12 +566,14 @@ pub fn pyramid_fusion(
     let mut all_laplacians: Vec<Vec<ImageF32>> = Vec::with_capacity(frames.len());
     for (i, frame) in frames.iter().enumerate() {
         check_cancel(cancel)?;
-        let work = if do_alpha {
-            premultiply_alpha(frame, params.max_pixel_value)
+        let work;
+        let src = if do_alpha {
+            work = premultiply_alpha(frame, params.max_pixel_value);
+            &work
         } else {
-            frame.clone()
+            frame
         };
-        all_laplacians.push(laplacian_pyramid(&work, levels, kernel));
+        all_laplacians.push(laplacian_pyramid(src, levels, kernel));
         report(
             progress,
             i + 1,
@@ -582,7 +588,7 @@ pub fn pyramid_fusion(
     // 2) Fuse coarsest Gaussian base by entropy/deviation.
     check_cancel(cancel)?;
     report(progress, 1, 1, Phase::FusingBase);
-    let bases: Vec<ImageF32> = (0..frames.len()).map(|i| get(i, n_levels).clone()).collect();
+    let bases: Vec<&ImageF32> = (0..frames.len()).map(|i| get(i, n_levels)).collect();
     let fused_base = get_fused_base(&bases, params);
 
     // 3) Fuse detail levels, coarse to fine.
@@ -590,8 +596,7 @@ pub fn pyramid_fusion(
     fused_levels[n_levels] = Some(fused_base);
     for (step, level) in (0..n_levels).rev().enumerate() {
         check_cancel(cancel)?;
-        let level_imgs: Vec<ImageF32> =
-            (0..frames.len()).map(|i| get(i, level).clone()).collect();
+        let level_imgs: Vec<&ImageF32> = (0..frames.len()).map(|i| get(i, level)).collect();
         fused_levels[level] = Some(fuse_laplacian_level(
             &level_imgs,
             kernel,

@@ -10,9 +10,11 @@ Python между .NET-приложением и обработкой типа S
 
 **Этап 1 — портирование начато: ядро Laplacian pyramid fusion на Rust
 готово (чистый Rust, без внешних крейтов и без FFI), синтетические тесты
-зелёные. Выравнивание ORB/SIFT — следующий шаг, нужны код
-`ShineStacker.Sharp` и реальные тестовые кадры
-([формат запроса](docs/TEST_FRAMES.md)).**
+зелёные. Проверено на реальном стеке `samples/` (подмножество кадров,
+harness `examples/fuse_raw.rs`): fusion работает, но межкадровые сдвиги
+до ~68×16 px требуют выравнивания — это следующий шаг, для него нужны
+код `ShineStacker.Sharp` и разбор формата кадров
+([подробности](docs/TEST_FRAMES.md)).**
 
 - Рабочая директория на ПК владельца: `D:\MicroscopeSoft\ShineStackerRust`
 - Репозиторий: https://github.com/ivanipp177-dev/ShineStackerRust
