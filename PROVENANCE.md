@@ -22,6 +22,12 @@
   Rust-переписывание алгоритма из upstream `pyramid.py` /
   `base_stack_algo.py` (пин `v1.18.2`, см. шапку `pyramid.rs`).
   Распространяется под LGPL-3.0; полный текст — `LICENSE` в корне.
+- `src/align.rs`, `src/engine.rs` — переписывание по `RigidAligner` /
+  `ShineStackerEngine` из https://github.com/ivanipp177-dev/ShineStacker.Sharp
+  (LGPL-3.0-or-later там; консервативно держим крейт под LGPL-3.0-only
+  из-за upstream-части, см. `docs/SHARP-MAPPING.md`).
+- `src/ffi.rs` — собственный клей C ABI поверх библиотеки
+  (LGPL-3.0 в составе крейта).
 - Модуль self-contained: внешних Rust-зависимостей на этом шаге нет
   (проверять лицензии каждого нового крейта до добавления — см. ниже).
 

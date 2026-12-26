@@ -8,19 +8,26 @@ Python между .NET-приложением и обработкой типа S
 
 ## Статус
 
-**Этап 1 — портирование начато: ядро Laplacian pyramid fusion на Rust
-готово (чистый Rust, без внешних крейтов и без FFI), синтетические тесты
-зелёные. Проверено на реальном стеке `samples/` (подмножество кадров,
-harness `examples/fuse_raw.rs`): fusion работает, но межкадровые сдвиги
-до ~68×16 px требуют выравнивания — это следующий шаг, для него нужны
-код `ShineStacker.Sharp` и разбор формата кадров
-([подробности](docs/TEST_FRAMES.md)).**
+**Версия 0.2.0 — своя Rust-библиотека EDF с нативной DLL-интеграцией
+в .NET (cdylib + C ABI, см. [docs/NATIVE_DLL.md](docs/NATIVE_DLL.md)).
+Ядро: rigid-выравнивание (цепочка от среднего кадра) + streaming
+Laplacian pyramid fusion с halo-support. Не копия Sharp/upstream, а
+развитие: отчёты по кадрам (матрицы/inliers/RMS), тайминги фаз,
+детерминированный seed, stride-aware потоковая конверсия из borrowed-
+буферов без материализации кадров и параллельный blur/warp.
+Изученные соответствия —
+в [docs/SHARP-MAPPING.md](docs/SHARP-MAPPING.md); полный sample-стек
+(20×1080p) собирается без двоения контуров.**
 
 - Рабочая директория на ПК владельца: `D:\MicroscopeSoft\ShineStackerRust`
 - Репозиторий: https://github.com/ivanipp177-dev/ShineStackerRust
 - Решения и открытые вопросы: [`DECISIONS.md`](DECISIONS.md)
 - Аудит upstream и текущего `ShineStacker.Sharp`: [`docs/EDF-Rust-audit.md`](docs/EDF-Rust-audit.md)
 - Происхождение и лицензии: [`PROVENANCE.md`](PROVENANCE.md)
+
+- Минимальный Windows-стенд для проверки DLL из .NET — [`test-app/`](test-app/README.md)
+  (WPF: выбор папки стека, прогресс, результат в окне).
+- Тот же стенд целиком на Rust (egui, без .NET) — [`test-app-rust/`](test-app-rust/README.md).
 
 ## Зафиксированный upstream (для аудита)
 

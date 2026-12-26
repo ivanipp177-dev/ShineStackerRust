@@ -1,6 +1,6 @@
 [package]
 name = "shinestacker-rust"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "LGPL-3.0-only"
 description = "Rust EDF/focus-stacking core for nView-macro (Laplacian pyramid fusion port)"
@@ -10,7 +10,7 @@ description = "Rust EDF/focus-stacking core for nView-macro (Laplacian pyramid f
 
 [lib]
 name = "shine_stacker_rust"
-crate-type = ["rlib"]
+crate-type = ["rlib", "cdylib"]  # cdylib = native DLL for .NET P/Invoke (see docs/NATIVE_DLL.md)
 
 [dependencies]
 # No external crates in the MVP core on purpose: std only.

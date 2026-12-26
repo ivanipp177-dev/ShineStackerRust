@@ -74,6 +74,7 @@ impl Default for PyramidParams {
 /// Coarse progress phases reported to the optional progress callback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
+    Aligning,
     BuildingPyramids,
     FusingBase,
     FusingLevels,
@@ -106,7 +107,7 @@ fn report(progress: Option<&(dyn Fn(Progress))>, current: usize, total: usize, p
 }
 
 /// OpenCV `BORDER_REFLECT101` index mapping: `-1 -> 1`, `n -> n-2`, etc.
-fn reflect101(index: i64, size: i64) -> usize {
+pub(crate) fn reflect101(index: i64, size: i64) -> usize {
     if size <= 1 {
         return 0;
     }
@@ -132,46 +133,7 @@ fn gen_kernel_1d(gen_kernel: f32) -> [f32; 5] {
 
 /// Separable convolution with `BORDER_REFLECT101` (all channels).
 fn convolve(img: &ImageF32, kernel: [f32; 5]) -> ImageF32 {
-    let (w, h, ch) = (
-        img.width_usize(),
-        img.height_usize(),
-        img.channels as usize,
-    );
-    let radius = 2i64;
-    // Horizontal pass.
-    let mut tmp = vec![0.0f32; img.data.len()];
-    for y in 0..h {
-        for x in 0..w {
-            for c in 0..ch {
-                let mut acc = 0.0f32;
-                for (k, &kv) in kernel.iter().enumerate() {
-                    let sx = reflect101(x as i64 + k as i64 - radius, w as i64);
-                    acc += kv * img.data[(y * w + sx) * ch + c];
-                }
-                tmp[(y * w + x) * ch + c] = acc;
-            }
-        }
-    }
-    // Vertical pass.
-    let mut out = vec![0.0f32; img.data.len()];
-    for y in 0..h {
-        for x in 0..w {
-            for c in 0..ch {
-                let mut acc = 0.0f32;
-                for (k, &kv) in kernel.iter().enumerate() {
-                    let sy = reflect101(y as i64 + k as i64 - radius, h as i64);
-                    acc += kv * tmp[(sy * w + x) * ch + c];
-                }
-                out[(y * w + x) * ch + c] = acc;
-            }
-        }
-    }
-    ImageF32 {
-        width: img.width,
-        height: img.height,
-        channels: img.channels,
-        data: out,
-    }
+    gaussian_blur_generic(img, &kernel)
 }
 
 /// Gaussian blur (generating kernel) followed by 2x downsampling.
@@ -637,6 +599,373 @@ pub fn pyramid_fusion(
         img = unpremultiply_alpha(&img, params.max_pixel_value);
     }
     Ok(img)
+}
+
+/// Separable Gaussian blur with an arbitrary 1-D kernel (REFLECT101).
+/// Rows are processed in parallel with scoped threads (std only, capped
+/// at 8 threads; small images stay single-threaded).
+pub(crate) fn gaussian_blur_generic(img: &ImageF32, kernel: &[f32]) -> ImageF32 {
+    let (w, h, ch) = (
+        img.width_usize(),
+        img.height_usize(),
+        img.channels as usize,
+    );
+    let r = (kernel.len() / 2) as i64;
+    let row_len = w * ch;
+    let threads = if h < 128 {
+        1
+    } else {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(8)
+            .min(h)
+    };
+    let mut tmp = vec![0.0f32; img.data.len()];
+    let mut out = vec![0.0f32; img.data.len()];
+    if threads <= 1 {
+        for y in 0..h {
+            for x in 0..w {
+                for c in 0..ch {
+                    let mut acc = 0.0f32;
+                    for (k, &kv) in kernel.iter().enumerate() {
+                        let sx = reflect101(x as i64 + k as i64 - r, w as i64);
+                        acc += kv * img.data[(y * w + sx) * ch + c];
+                    }
+                    tmp[(y * w + x) * ch + c] = acc;
+                }
+            }
+        }
+        for y in 0..h {
+            for x in 0..w {
+                for c in 0..ch {
+                    let mut acc = 0.0f32;
+                    for (k, &kv) in kernel.iter().enumerate() {
+                        let sy = reflect101(y as i64 + k as i64 - r, h as i64);
+                        acc += kv * tmp[(sy * w + x) * ch + c];
+                    }
+                    out[(y * w + x) * ch + c] = acc;
+                }
+            }
+        }
+    } else {
+        let rows_per_chunk = (h + threads - 1) / threads;
+        // Horizontal pass: output rows are independent.
+        {
+            let chunks: Vec<&mut [f32]> =
+                tmp.chunks_mut(row_len * rows_per_chunk).collect();
+            std::thread::scope(|scope| {
+                for (ci, chunk) in chunks.into_iter().enumerate() {
+                    let src = &img.data;
+                    scope.spawn(move || {
+                        let y_start = ci * rows_per_chunk;
+                        for (ly, row) in chunk.chunks_mut(row_len).enumerate() {
+                            let y = y_start + ly;
+                            for x in 0..w {
+                                for c in 0..ch {
+                                    let mut acc = 0.0f32;
+                                    for (k, &kv) in kernel.iter().enumerate() {
+                                        let sx =
+                                            reflect101(x as i64 + k as i64 - r, w as i64);
+                                        acc += kv * src[(y * w + sx) * ch + c];
+                                    }
+                                    row[x * ch + c] = acc;
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+        }
+        // Vertical pass: output rows are independent (tmp is read-only).
+        {
+            let chunks: Vec<&mut [f32]> =
+                out.chunks_mut(row_len * rows_per_chunk).collect();
+            std::thread::scope(|scope| {
+                for (ci, chunk) in chunks.into_iter().enumerate() {
+                    let src = &tmp;
+                    scope.spawn(move || {
+                        let y_start = ci * rows_per_chunk;
+                        for (ly, row) in chunk.chunks_mut(row_len).enumerate() {
+                            let y = y_start + ly;
+                            for x in 0..w {
+                                for c in 0..ch {
+                                    let mut acc = 0.0f32;
+                                    for (k, &kv) in kernel.iter().enumerate() {
+                                        let sy =
+                                            reflect101(y as i64 + k as i64 - r, h as i64);
+                                        acc += kv * src[(sy * w + x) * ch + c];
+                                    }
+                                    row[x * ch + c] = acc;
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+        }
+    }
+    ImageF32 {
+        width: img.width,
+        height: img.height,
+        channels: img.channels,
+        data: out,
+    }
+}
+
+/// OpenCV-style Gaussian kernel for `GaussianBlur` with ksize (0,0):
+/// radius = ceil(3*sigma), weights exp(-t^2/(2 sigma^2)), normalised.
+fn gaussian_kernel_auto(sigma: f32) -> Vec<f32> {
+    let radius = (3.0 * sigma).ceil() as i64;
+    let mut kernel = Vec::with_capacity((2 * radius + 1) as usize);
+    let mut sum = 0.0f32;
+    for i in -radius..=radius {
+        let t = i as f32;
+        let v = (-(t * t) / (2.0 * sigma * sigma)).exp();
+        kernel.push(v);
+        sum += v;
+    }
+    for v in &mut kernel {
+        *v /= sum;
+    }
+    kernel
+}
+
+/// Sharp halo scores for one frame's Laplacian pyramid (coarse-to-fine
+/// storage in this module: index 0 is the finest detail level):
+/// level 0 by energy, levels >= 1 by halo support (sqrt of finest
+/// energy, cumulatively reduced, Gaussian-smoothed sigma=8 for level>0).
+fn halo_scores(
+    lap: &[ImageF32],
+    params: &PyramidParams,
+    kernel: [f32; 5],
+) -> Vec<Vec<f32>> {
+    let finest = &lap[0];
+    let gray = gray_image(finest, params.channel_order);
+    let squared = ImageF32 {
+        width: finest.width,
+        height: finest.height,
+        channels: 1,
+        data: gray.iter().map(|&v| v * v).collect(),
+    };
+    let energy0 = convolve(&squared, kernel).data;
+    let mut scores: Vec<Vec<f32>> = Vec::with_capacity(lap.len());
+    scores.push(energy0.clone());
+    // Unblurred cumulative support; blur is applied per level on top of
+    // the reduced support (not fed back), matching Sharp's Score().
+    let mut support_raw = ImageF32 {
+        width: finest.width,
+        height: finest.height,
+        channels: 1,
+        data: energy0.iter().map(|&v| v.max(0.0).sqrt()).collect(),
+    };
+    let blur_kernel = gaussian_kernel_auto(8.0);
+    for level in 1..lap.len() {
+        let reduced = crop(
+            &reduce_layer(&support_raw, kernel),
+            lap[level].width_usize(),
+            lap[level].height_usize(),
+        );
+        support_raw = reduced.clone();
+        if level > 0 {
+            scores.push(gaussian_blur_generic(&reduced, &blur_kernel).data);
+        } else {
+            scores.push(reduced.data);
+        }
+    }
+    scores
+}
+
+/// Streaming pyramid fusion with Sharp's halo-support semantics.
+///
+/// Frames are consumed one at a time: only the fused pyramid, the best
+/// score planes and the current frame's pyramid are resident. This is
+/// the memory improvement over [`pyramid_fusion`] (which stores every
+/// frame's pyramid), and matches `ShineStacker.Sharp`'s PyramidFuser
+/// level selection: finest by energy, coarser levels by halo support.
+fn streaming_core<F>(
+    mut next_frame: F,
+    expected_count: usize,
+    params: &PyramidParams,
+    cancel: Option<&AtomicBool>,
+    progress: Option<&(dyn Fn(Progress))>,
+) -> Result<ImageF32, Error>
+where
+    F: FnMut() -> Option<Result<ImageF32, Error>>,
+{
+    if params.kernel_size != 5 {
+        return Err(Error::InvalidParameter(
+            "kernel_size must be 5 in this port",
+        ));
+    }
+    if !params.gen_kernel.is_finite() || params.max_pixel_value <= 0.0 {
+        return Err(Error::InvalidParameter("gen_kernel/max_pixel_value"));
+    }
+    let kernel = gen_kernel_1d(params.gen_kernel);
+    let mut fused: Option<Vec<ImageF32>> = None;
+    let mut best: Option<Vec<Vec<f32>>> = None;
+    let mut dims: Option<(u32, u32, u8)> = None;
+    let mut levels = 0usize;
+    let mut count = 0usize;
+
+    while let Some(frame_res) = next_frame() {
+        let frame = frame_res?;
+        check_cancel(cancel)?;
+        count += 1;
+        match dims {
+            None => {
+                match frame.channels {
+                    1 | 3 | 4 => {}
+                    ch => return Err(Error::UnsupportedChannels(ch)),
+                }
+                dims = Some((frame.width, frame.height, frame.channels));
+                levels = requested_levels(frame.width, frame.height, params.min_size).max(1);
+            }
+            Some((w, h, ch)) => {
+                if frame.width != w || frame.height != h || frame.channels != ch {
+                    return Err(Error::DimensionMismatch { index: count - 1 });
+                }
+            }
+        }
+        let lap = laplacian_pyramid(&frame, levels, kernel);
+        let scores = halo_scores(&lap, params, kernel);
+        match (&mut fused, &mut best) {
+            (None, None) => {
+                fused = Some(lap);
+                best = Some(scores);
+            }
+            (Some(fused_levels), Some(best_scores)) => {
+                for level in 0..fused_levels.len().min(lap.len()) {
+                    let ch = fused_levels[level].channels as usize;
+                    let target = &mut fused_levels[level].data;
+                    let best_plane = &mut best_scores[level];
+                    let score = &scores[level];
+                    let src = &lap[level].data;
+                    for i in 0..best_plane.len() {
+                        if score[i] > best_plane[i] {
+                            best_plane[i] = score[i];
+                            for c in 0..ch {
+                                target[i * ch + c] = src[i * ch + c];
+                            }
+                        }
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+        report(
+            progress,
+            count,
+            expected_count.max(count),
+            Phase::BuildingPyramids,
+        );
+    }
+    if count == 0 {
+        return Err(Error::EmptyInput);
+    }
+    let mut fused_levels = fused.expect("at least one frame");
+    let n_levels = fused_levels.len() - 1;
+    let mut img = fused_levels.pop().expect("base level");
+    for level in (0..n_levels).rev() {
+        check_cancel(cancel)?;
+        let expanded = crop(
+            &expand_layer(&img, kernel),
+            fused_levels[level].width_usize(),
+            fused_levels[level].height_usize(),
+        );
+        img = ImageF32 {
+            width: expanded.width,
+            height: expanded.height,
+            channels: expanded.channels,
+            data: expanded
+                .data
+                .iter()
+                .zip(&fused_levels[level].data)
+                .map(|(e, d)| e + d)
+                .collect(),
+        };
+        report(
+            progress,
+            n_levels - level,
+            n_levels.max(1),
+            Phase::Collapsing,
+        );
+    }
+    for v in &mut img.data {
+        *v = v.abs().clamp(0.0, params.max_pixel_value);
+    }
+    Ok(img)
+}
+
+
+/// Streaming fusion over an iterator of owned frames.
+pub fn pyramid_fusion_streaming_iter<I>(
+    frames: I,
+    expected_count: usize,
+    params: &PyramidParams,
+    cancel: Option<&AtomicBool>,
+    progress: Option<&(dyn Fn(Progress))>,
+) -> Result<ImageF32, Error>
+where
+    I: Iterator<Item = ImageF32>,
+{
+    let mut it = frames;
+    streaming_core(
+        move || it.next().map(Ok),
+        expected_count,
+        params,
+        cancel,
+        progress,
+    )
+}
+
+/// Streaming fusion driven by a factory: `factory(index)` produces the
+/// (already selected) frame for `indices[position]` on demand — used by
+/// the borrowed-buffer pipeline so frames are converted/warped lazily
+/// inside the fusion loop and never materialised all at once.
+pub fn pyramid_fusion_streaming_factory<F>(
+    indices: &[usize],
+    mut factory: F,
+    params: &PyramidParams,
+    cancel: Option<&AtomicBool>,
+    progress: Option<&(dyn Fn(Progress))>,
+) -> Result<ImageF32, Error>
+where
+    F: FnMut(usize) -> Result<ImageF32, Error>,
+{
+    let mut pos = 0usize;
+    streaming_core(
+        move || {
+            if pos >= indices.len() {
+                None
+            } else {
+                let idx = indices[pos];
+                pos += 1;
+                Some(factory(idx))
+            }
+        },
+        indices.len(),
+        params,
+        cancel,
+        progress,
+    )
+}
+
+/// Streaming fusion over a slice of frames (each frame is cloned into
+/// the iterator — use [`pyramid_fusion_streaming_iter`] to avoid that).
+pub fn pyramid_fusion_streaming(
+    frames: &[ImageF32],
+    params: &PyramidParams,
+    cancel: Option<&AtomicBool>,
+    progress: Option<&(dyn Fn(Progress))>,
+) -> Result<ImageF32, Error> {
+    pyramid_fusion_streaming_iter(
+        frames.iter().cloned(),
+        frames.len(),
+        params,
+        cancel,
+        progress,
+    )
 }
 
 #[cfg(test)]

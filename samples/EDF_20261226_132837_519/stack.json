@@ -1,0 +1,158 @@
+{
+  "SchemaVersion": 1,
+  "SavedAt": "2026-12-26T13:28:44.6989705+03:00",
+  "CameraId": "\\\\?\\usb#vid_0547\u0026pid_13a9#6\u002628cf390b\u00260\u00262",
+  "CameraName": "E3ISPM08300KPE",
+  "Width": 3840,
+  "Height": 2160,
+  "Format": "Bgr32",
+  "Stride": 15360,
+  "ZoomMagnification": 1,
+  "FrontLensMagnification": 1,
+  "Frames": [
+    {
+      "FileName": "frame_0001.raw",
+      "Sequence": 328,
+      "Timestamp": "2026-12-26T13:28:29.8481784+03:00",
+      "ByteCount": 33177600
+    },
+    {
+      "FileName": "frame_0002.raw",
+      "Sequence": 338,
+      "Timestamp": "2026-12-26T13:28:30.180502+03:00",
+      "ByteCount": 33177600
+    },
+    {
+      "FileName": "frame_0003.raw",
+      "Sequence": 347,
+      "Timestamp": "2026-12-26T13:28:30.4806667+03:00",
+      "ByteCount": 33177600
+    },
+    {
+      "FileName": "frame_0004.raw",
+      "Sequence": 356,
+      "Timestamp": "2026-12-26T13:28:30.785148+03:00",
+      "ByteCount": 33177600
+    },
+    {
+      "FileName": "frame_0005.raw",
+      "Sequence": 366,
+      "Timestamp": "2026-12-26T13:28:31.1136845+03:00",
+      "ByteCount": 33177600
+    },
+    {
+      "FileName": "frame_0006.raw",
+      "Sequence": 376,
+      "Timestamp": "2026-12-26T13:28:31.4473107+03:00",
+      "ByteCount": 33177600
+    },
+    {
+      "FileName": "frame_0007.raw",
+      "Sequence": 386,
+      "Timestamp": "2026-12-26T13:28:31.7801867+03:00",
+      "ByteCount": 33177600
+    },
+    {
+      "FileName": "frame_0008.raw",
+      "Sequence": 395,
+      "Timestamp": "2026-12-26T13:28:32.080695+03:00",
+      "ByteCount": 33177600
+    },
+    {
+      "FileName": "frame_0009.raw",
+      "Sequence": 404,
+      "Timestamp": "2026-12-26T13:28:32.3814058+03:00",
+      "ByteCount": 33177600
+    },
+    {
+      "FileName": "frame_0010.raw",
+      "Sequence": 414,
+      "Timestamp": "2026-12-26T13:28:32.7139952+03:00",
+      "ByteCount": 33177600
+    },
+    {
+      "FileName": "frame_0011.raw",
+      "Sequence": 423,
+      "Timestamp": "2026-12-26T13:28:33.0150469+03:00",
+      "ByteCount": 33177600
+    },
+    {
+      "FileName": "frame_0012.raw",
+      "Sequence": 433,
+      "Timestamp": "2026-12-26T13:28:33.3472184+03:00",
+      "ByteCount": 33177600
+    },
+    {
+      "FileName": "frame_0013.raw",
+      "Sequence": 443,
+      "Timestamp": "2026-12-26T13:28:33.6816985+03:00",
+      "ByteCount": 33177600
+    },
+    {
+      "FileName": "frame_0014.raw",
+      "Sequence": 453,
+      "Timestamp": "2026-12-26T13:28:34.0130559+03:00",
+      "ByteCount": 33177600
+    },
+    {
+      "FileName": "frame_0015.raw",
+      "Sequence": 461,
+      "Timestamp": "2026-12-26T13:28:34.3151203+03:00",
+      "ByteCount": 33177600
+    },
+    {
+      "FileName": "frame_0016.raw",
+      "Sequence": 470,
+      "Timestamp": "2026-12-26T13:28:34.6151539+03:00",
+      "ByteCount": 33177600
+    },
+    {
+      "FileName": "frame_0017.raw",
+      "Sequence": 479,
+      "Timestamp": "2026-12-26T13:28:34.9466373+03:00",
+      "ByteCount": 33177600
+    },
+    {
+      "FileName": "frame_0018.raw",
+      "Sequence": 488,
+      "Timestamp": "2026-12-26T13:28:35.250821+03:00",
+      "ByteCount": 33177600
+    },
+    {
+      "FileName": "frame_0019.raw",
+      "Sequence": 498,
+      "Timestamp": "2026-12-26T13:28:35.5831724+03:00",
+      "ByteCount": 33177600
+    },
+    {
+      "FileName": "frame_0020.raw",
+      "Sequence": 508,
+      "Timestamp": "2026-12-26T13:28:35.916617+03:00",
+      "ByteCount": 33177600
+    },
+    {
+      "FileName": "frame_0021.raw",
+      "Sequence": 518,
+      "Timestamp": "2026-12-26T13:28:36.2475103+03:00",
+      "ByteCount": 33177600
+    },
+    {
+      "FileName": "frame_0022.raw",
+      "Sequence": 527,
+      "Timestamp": "2026-12-26T13:28:36.5477408+03:00",
+      "ByteCount": 33177600
+    },
+    {
+      "FileName": "frame_0023.raw",
+      "Sequence": 537,
+      "Timestamp": "2026-12-26T13:28:36.8803563+03:00",
+      "ByteCount": 33177600
+    },
+    {
+      "FileName": "frame_0024.raw",
+      "Sequence": 547,
+      "Timestamp": "2026-12-26T13:28:37.2137209+03:00",
+      "ByteCount": 33177600
+    }
+  ]
+}
